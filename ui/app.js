@@ -223,11 +223,72 @@
     await openCodeFile(target);
   }
 
+  function escapeHtml(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  function highlightCode(relPath, raw) {
+    const esc = escapeHtml(raw);
+    if (relPath.endsWith('.json')) {
+      return esc.replace(
+        /(&quot;|")(\\.|[^"\\])*\1(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+        (m, _q, _g, isKey, kw) => {
+          if (isKey) return `<span class="tok-key">${m.slice(0, -isKey.length)}</span>${isKey}`;
+          if (kw) return `<span class="tok-bool">${m}</span>`;
+          if (m.startsWith('"')) return `<span class="tok-str">${m}</span>`;
+          return `<span class="tok-num">${m}</span>`;
+        }
+      );
+    }
+    return esc
+      .replace(/(#[^\n]*)/g, '<span class="tok-cmt">$1</span>')
+      .replace(
+        /\b(def|class|import|from|return|if|elif|else|for|in|while|with|as|try|except|raise|True|False|None)\b/g,
+        '<span class="tok-kw">$1</span>'
+      );
+  }
+
+  function renderSafeMarkdown(raw) {
+    const lines = String(raw || '').split('\n');
+    const out = [];
+    let inList = false;
+    const inline = (line) =>
+      escapeHtml(line)
+        .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<span class="md-badge">$1</span>')
+        .replace(/`([^`]+)`/g, '<code class="md-code">$1</code>')
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) {
+        if (inList) { out.push('</ul>'); inList = false; }
+        continue;
+      }
+      if (line.startsWith('- ') || line.startsWith('* ')) {
+        if (!inList) { out.push('<ul>'); inList = true; }
+        out.push(`<li>${inline(line.slice(2))}</li>`);
+      } else if (line.startsWith('### ') || line.startsWith('## ')) {
+        if (inList) { out.push('</ul>'); inList = false; }
+        out.push(`<p><strong>${inline(line.replace(/^#+\s*/, ''))}</strong></p>`);
+      } else if (line.startsWith('|')) {
+        continue; // Keep chat cards scannable (skip raw markdown table borders)
+      } else {
+        if (inList) { out.push('</ul>'); inList = false; }
+        out.push(`<p>${inline(line)}</p>`);
+      }
+    }
+    if (inList) out.push('</ul>');
+    return out.join('');
+  }
+
   async function openCodeFile(relPath) {
     if (!state.current || !relPath) return;
     const pid = encodeURIComponent(state.current.id);
     const d = await api(`/api/projects/${pid}/code/file?path=${encodeURIComponent(relPath)}`);
-    $('code-viewer').textContent = d.content || '';
+    $('code-viewer').innerHTML = highlightCode(relPath, d.content || '');
   }
 
   function swapVideoSource(url, seekTo, seq, onReady) {
@@ -722,7 +783,8 @@
             <div class="dmsg-body"></div>
             ${extra}
           `;
-          div.querySelector('.dmsg-body').textContent = m.text;
+          div.querySelector('.dmsg-body').innerHTML =
+            m.role === 'user' ? escapeHtml(m.text) : renderSafeMarkdown(m.text);
           const img = div.querySelector('.dmsg-sb');
           if (img) {
             img.onclick = () => showInspect(`v${m.version} 审片接触表`, `<img src="${img.src}" style="width:100%;border-radius:6px" />`);

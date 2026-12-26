@@ -3,18 +3,29 @@
 > **Application-native, single-binary Rust Agentic NLE** — select time ranges on a multi-track timeline, drag spatial pixel boxes directly on the video canvas, attach persistent assets & external codebases, and let **Codex (`gpt-6.3-astra`, `reasoningEffort >= high`)** edit your video as **Git-versioned Code-as-Truth** with sub-second NVENC real-time re-rendering.
 
 <p align="center">
-  <img src="docs/demo.gif" alt="Video Studio — UI Timeline & Spatial Box Selection + Natural Language Code-as-Truth Editing Demo" width="100%" />
+  <img src="docs/demo.gif" alt="Video Studio — Live NASA Artemis I Liftoff UI Box Selection + Natural Language Code-as-Truth Editing Demo" width="100%" />
 </p>
 
 <p align="center">
   <sub>
-    Interactive workflow on open-source sample footage (<em>Pacific Sea Nettle</em>, CC-BY test clip):
-    <strong>1)</strong> drag <code>[In, Out]</code> timeline range &nbsp;→&nbsp;
-    <strong>2)</strong> draw spatial pixel <code>NormBox</code> on canvas &nbsp;→&nbsp;
-    <strong>3)</strong> natural-language prompt &amp; live Astra streaming &nbsp;→&nbsp;
-    <strong>4)</strong> single-pass NVENC compile from <code>code/scene.json</code> &amp; <code>A/B</code> split-wipe review.
+    Live end-to-end demo on Public Domain footage (<strong>NASA Artemis I Launch</strong>, 720p + audio):
+    <strong>1)</strong> drag <code>[In, Out]</code> onto the roaring audio waveform peak &nbsp;→&nbsp;
+    <strong>2)</strong> draw spatial <code>NormBox</code> around the rising SLS rocket &nbsp;→&nbsp;
+    <strong>3)</strong> one natural-language prompt compiles <code>code/scene.json</code> + <code>code/pipeline.py</code> in a single NVENC pass &nbsp;→&nbsp;
+    <strong>4)</strong> live-playing IMAX grade + <code>2.5×</code> optical PiP magnifier + live ticking <code>T+</code> mission HUD + synchronized <code>A/B</code> split-wipe.
   </sub>
 </p>
+
+<table>
+  <tr>
+    <td><img src="docs/preview_v1.png" alt="Code-as-Truth IMAX Mission HUD & 2.5x Optical PiP Loupe" /></td>
+    <td><img src="docs/preview.png" alt="Live A/B Split-Screen Wipe: Raw NASA v0 vs Code-as-Truth v1" /></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><strong>Single-Pass NVENC Output (<code>v1</code>)</strong> · Syntax-highlighted <code>code/scene.json</code> + Live 2.5× Optical Loupe &amp; Ticking Telemetry</sub></td>
+    <td align="center"><sub><strong>Synchronized <code>A/B</code> Wipe Review</strong> · Raw Hazy NASA Footage (<code>v0</code>) vs IMAX Mission Control Broadcast (<code>v1</code>)</sub></td>
+  </tr>
+</table>
 
 ## Design Philosophy
 

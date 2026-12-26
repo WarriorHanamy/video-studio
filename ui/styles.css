@@ -76,10 +76,33 @@ html, body {
   display: flex; flex-direction: column; gap: 6px; flex-shrink: 0;
 }
 .code-editor {
-  flex: 1; width: 100%; border: none; resize: none; padding: 8px; margin: 0;
-  background: var(--bg-cinema); color: #dbeafe; font-size: 12px; line-height: 1.45;
+  flex: 1; width: 100%; border: none; resize: none; padding: 10px; margin: 0;
+  background: var(--bg-cinema); color: #cbd5e1; font-size: 11.5px; line-height: 1.5;
   outline: none; overflow: auto; white-space: pre;
 }
+.tok-key { color: #38bdf8; }
+.tok-str { color: #86efac; }
+.tok-num { color: #fbbf24; }
+.tok-bool { color: #c084fc; }
+.tok-kw { color: #c084fc; font-weight: 600; }
+.tok-cmt { color: #64748b; font-style: italic; }
+
+.md-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px; padding: 1px 5px; border-radius: 4px;
+  background: rgba(6, 182, 212, 0.14); color: var(--accent-hi);
+  border: 1px solid rgba(6, 182, 212, 0.28);
+}
+.md-badge {
+  display: inline-flex; align-items: center; padding: 0 6px; border-radius: 4px;
+  font-family: ui-monospace, monospace; font-size: 11.5px;
+  background: rgba(168, 85, 247, 0.18); color: #e9d5ff;
+  border: 1px solid rgba(168, 85, 247, 0.35);
+}
+.dmsg-body ul { margin: 4px 0 4px 16px; padding: 0; }
+.dmsg-body li { margin: 2px 0; }
+.dmsg-body p { margin: 0 0 4px; }
+.dmsg-body p:last-child { margin-bottom: 0; }
 .code-truth-actions {
   padding: 8px; border-top: 1px solid var(--border); background: var(--bg-elev);
   display: flex; gap: 6px; flex-shrink: 0;
@@ -126,7 +149,7 @@ html, body {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 276px minmax(420px, 1fr) 368px;
+  grid-template-columns: 256px minmax(460px, 1fr) 338px;
 }
 
 @media (max-width: 1120px) {
@@ -227,7 +250,7 @@ html, body {
   border-radius: 6px; overflow: hidden; user-select: none;
 }
 .media-frame video {
-  display: block; max-width: 100%; max-height: 52vh; width: auto; height: auto;
+  display: block; max-width: 100%; max-height: 58vh; width: auto; height: auto;
 }
 
 .live-preview-badge {

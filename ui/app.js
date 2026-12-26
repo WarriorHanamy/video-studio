@@ -2,31 +2,34 @@
   const state = {
     health: null,
     projects: [],
-    current: null,       // ClipProject
+    current: null,        // Persistent ProductionProject
     activeVersion: 0,
     compareOn: false,
     compareVersion: 0,
     compareSplit: 0.5,
+    safeGuides: false,
+    boxMode: true,
     startSec: 0,
     endSec: 0,
     loopSelection: false,
-    boxMode: true,
-    normBox: null,       // { x0, y0, x1, y1 }
-    markers: [],         // [{ time_sec, label }]
-    selectedAttIds: new Set(),
+    normBox: null,
+    markers: [],
+    pinnedAssetIds: new Set(),
+    pinnedCtxIds: new Set(),
     jobs: [],
     mediaRecorder: null,
     audioChunks: [],
     speechRec: null,
+    saveTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
 
   function fmtTime(sec) {
     const s = Math.max(0, Number(sec) || 0);
-    const mins = Math.floor(s / 60);
-    const rem = s - mins * 60;
-    return `${String(mins).padStart(2, '0')}:${rem.toFixed(3).padStart(6, '0')}`;
+    const m = Math.floor(s / 60);
+    const r = s - m * 60;
+    return `${String(m).padStart(2, '0')}:${r.toFixed(3).padStart(6, '0')}`;
   }
 
   function fmtSize(bytes) {
@@ -43,7 +46,7 @@
     );
   }
 
-  async function apiJson(url, opts = {}) {
+  async function api(url, opts = {}) {
     const res = await fetch(url, opts);
     if (!res.ok) {
       const txt = await res.text();
@@ -52,38 +55,33 @@
     return res.status === 204 ? null : res.json();
   }
 
-  function setGlobalLight(color, text) {
-    const dot = $('global-dot');
-    dot.className = `led led-${color}` + (color === 'blue' || color === 'amber' ? ' pulse' : '');
+  function setGlobalStatus(dotCls, text) {
+    $('global-dot').className = `dot dot-${dotCls}` + (dotCls === 'blue' || dotCls === 'amber' ? ' pulse' : '');
     $('global-text').textContent = text;
   }
 
-  function appendFeed(role, metaText, bodyText, extraHtml = '') {
-    const feed = $('chat-feed');
-    const div = document.createElement('div');
-    div.className = `msg-card ${role === 'user' ? 'msg-user' : 'msg-agent'}`;
-    div.innerHTML = `
-      <div class="msg-head">
-        <strong>${role === 'user' ? '你' : 'Video Studio'}</strong>
-        <span>${metaText}</span>
-      </div>
-      <div class="msg-body"></div>
-      ${extraHtml}
-    `;
-    div.querySelector('.msg-body').textContent = bodyText;
-    feed.appendChild(div);
-    feed.scrollTop = feed.scrollHeight;
+  function schedulePersistTimeline() {
+    if (!state.current) return;
+    clearTimeout(state.saveTimer);
+    state.saveTimer = setTimeout(() => {
+      api(`/api/projects/${encodeURIComponent(state.current.id)}/timeline`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          markers: state.markers,
+          last_selection: buildAnchorPayload(),
+        }),
+      }).catch(() => {});
+    }, 500);
   }
 
-  // ---- Init & Load ----
+  // ---- Init ----
   async function init() {
     bindEvents();
-    const savedTheme = localStorage.getItem('vs_theme');
-    if (savedTheme) document.documentElement.setAttribute('data-theme', savedTheme);
-
-    state.health = await apiJson('/api/health');
-    $('badge-hw').textContent = state.health.nvenc_available ? 'RTX NVENC 就绪' : 'CPU libx264';
-    $('badge-engine').textContent = `${state.health.agent_backend.toUpperCase()} · ${state.health.t3_model || 'default'}`;
+    state.health = await api('/api/health');
+    $('badge-hw').textContent = state.health.nvenc_available ? 'NVENC · GPU' : 'CPU libx264';
+    $('badge-model').textContent = `${state.health.model} · ${state.health.reasoning_effort}`;
+    $('effort-select').value = state.health.reasoning_effort === 'xhigh' ? 'xhigh' : 'high';
 
     await loadConfigForm();
     await refreshProjects();
@@ -92,18 +90,18 @@
   }
 
   async function refreshProjects(selectId = null) {
-    const data = await apiJson('/api/projects');
-    state.projects = data.projects || [];
+    const d = await api('/api/projects');
+    state.projects = d.projects || [];
     const sel = $('project-select');
     sel.innerHTML = '';
     if (!state.projects.length) {
-      sel.innerHTML = '<option value="">（暂无视频项目）</option>';
+      sel.innerHTML = '<option value="">（点击右侧新建持久化视频工程）</option>';
       return;
     }
     for (const p of state.projects) {
       const opt = document.createElement('option');
       opt.value = p.id;
-      opt.textContent = `${p.title} (v${p.active_version} · ${p.duration_sec.toFixed(1)}s)`;
+      opt.textContent = `${p.title} · v${p.active_version} (${p.asset_count}素材 / ${p.context_count}工程)`;
       sel.appendChild(opt);
     }
     const target = selectId || (state.current ? state.current.id : state.projects[0].id);
@@ -113,30 +111,39 @@
     }
   }
 
-  async function loadProject(id, keepTime = false) {
-    const prevTime = keepTime ? $('video-main').currentTime || 0 : 0;
-    const proj = await apiJson(`/api/projects/${encodeURIComponent(id)}`);
+  async function loadProject(id, keepPlayhead = false) {
+    const prevTime = keepPlayhead ? $('video-main').currentTime || 0 : 0;
+    const proj = await api(`/api/projects/${encodeURIComponent(id)}`);
     state.current = proj;
     state.activeVersion = proj.active_version;
-    state.compareVersion = 0;
+    state.markers = proj.markers || [];
 
     const ver = currentVerObj();
     const dur = ver ? ver.metadata.duration_sec : 0;
-    if (!keepTime || state.endSec <= 0 || state.endSec > dur) {
+
+    if (!keepPlayhead && proj.last_selection) {
+      state.startSec = Math.min(proj.last_selection.start_sec || 0, dur);
+      state.endSec = Math.min(proj.last_selection.end_sec || dur, dur);
+      if (state.endSec <= state.startSec) { state.startSec = 0; state.endSec = dur; }
+      state.normBox = proj.last_selection.norm_box || null;
+      $('scope-select').value = proj.last_selection.scope || 'splice_selected';
+    } else if (!keepPlayhead || state.endSec > dur || state.endSec <= state.startSec) {
       state.startSec = 0;
       state.endSec = dur;
     }
 
     $('empty-stage').classList.add('hidden');
-    $('player-box').classList.remove('hidden');
-    $('timeline-panel').classList.remove('hidden');
+    $('player-stage').classList.remove('hidden');
+    $('transport-deck').classList.remove('hidden');
+    $('nle-timeline').classList.remove('hidden');
     $('btn-download').classList.remove('hidden');
 
-    renderVersionPills();
-    renderVersionsTab();
-    renderAttachmentStrip();
-    await loadVersionMedia(state.activeVersion, prevTime);
-    updateAnchorCard();
+    renderMediaBin();
+    renderContextProjects();
+    renderCutsTab();
+    renderDirectorFeed();
+    renderPinnedStrip();
+    await loadVersionMedia(state.activeVersion, keepPlayhead ? prevTime : (proj.last_selection?.playhead_sec || 0));
   }
 
   async function loadVersionMedia(version, seekTo = 0) {
@@ -147,109 +154,107 @@
 
     const pid = encodeURIComponent(state.current.id);
     const vUrl = `/api/projects/${pid}/versions/${version}/video?t=${Date.now()}`;
-    const mainVid = $('video-main');
-    mainVid.src = vUrl;
-    mainVid.load();
-    mainVid.onloadedmetadata = () => {
-      const d = mainVid.duration || ver.metadata.duration_sec;
+    const vid = $('video-main');
+    vid.src = vUrl;
+    vid.load();
+    vid.onloadedmetadata = () => {
+      const d = vid.duration || ver.metadata.duration_sec;
       if (state.endSec > d || state.endSec <= state.startSec) {
         state.startSec = 0;
         state.endSec = d;
       }
-      mainVid.currentTime = Math.min(seekTo, Math.max(0, d - 0.05));
+      vid.currentTime = Math.min(seekTo, Math.max(0, d - 0.05));
+      drawRuler(d);
+      renderFxLane(d);
       updateTimelineUI();
-      updateBoxOverlayUI();
+      updateBoxUI();
     };
 
     $('btn-download').href = `/api/projects/${pid}/versions/${version}/video`;
     $('btn-download').download = `${state.current.title}_v${version}.mp4`;
 
     const m = ver.metadata;
-    $('video-meta-bar').textContent =
+    $('video-spec-bar').textContent =
       `v${version} · ${m.width}×${m.height} · ${m.fps.toFixed(1)}fps · ${m.duration_sec.toFixed(2)}s · ${m.codec}/${m.pix_fmt} · ${fmtSize(m.size_bytes)} · ${m.has_audio ? m.audio_codec : '无音轨'} · ${m.faststart_ok ? 'faststart ✓' : 'no-faststart'}`;
 
     $('filmstrip-img').src = `/api/projects/${pid}/versions/${version}/filmstrip?t=${Date.now()}`;
     try {
-      const peaks = await apiJson(`/api/projects/${pid}/versions/${version}/waveform`);
+      const peaks = await api(`/api/projects/${pid}/versions/${version}/waveform`);
       drawWaveform(peaks);
     } catch {
       drawWaveform([]);
     }
 
-    renderVersionPills();
-    syncCompareSource();
-    updateAnchorCard();
+    renderVersionStrip();
+    syncCompare();
+    updateInspector();
+  }
+
+  // ---- Timeline Rendering (Ruler + Waveform + FX History Blocks) ----
+  function drawRuler(dur) {
+    const c = $('tl-ruler');
+    const w = (c.width = c.clientWidth || 900);
+    const h = (c.height = 24);
+    const ctx = c.getContext('2d');
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#0e1016';
+    ctx.fillRect(0, 0, w, h);
+    const step = dur <= 10 ? 1 : dur <= 30 ? 2 : dur <= 120 ? 10 : 30;
+    ctx.strokeStyle = '#364156';
+    ctx.fillStyle = '#8b95a7';
+    ctx.font = '11px ui-monospace, monospace';
+    for (let t = 0; t <= dur; t += step) {
+      const x = Math.round((t / Math.max(0.1, dur)) * w);
+      ctx.beginPath();
+      ctx.moveTo(x, 12);
+      ctx.lineTo(x, h);
+      ctx.stroke();
+      const label = `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+      ctx.fillText(label, x + 3, 12);
+    }
   }
 
   function drawWaveform(peaks) {
-    const canvas = $('waveform-canvas');
-    const ctx = canvas.getContext('2d');
-    const w = (canvas.width = canvas.clientWidth || 600);
-    const h = (canvas.height = 26);
+    const c = $('waveform-canvas');
+    const w = (c.width = c.clientWidth || 900);
+    const h = (c.height = 36);
+    const ctx = c.getContext('2d');
     ctx.clearRect(0, 0, w, h);
-    if (!peaks || !peaks.length) return;
-    ctx.fillStyle = 'rgba(56, 189, 248, 0.75)';
+    if (!peaks || !peaks.length) {
+      ctx.fillStyle = '#364156';
+      ctx.font = '11px sans-serif';
+      ctx.fillText('（本片无音轨 — 可在左侧素材库拖入配音或 BGM）', 10, 22);
+      return;
+    }
+    ctx.fillStyle = 'rgba(34, 211, 238, 0.72)';
     const bw = w / peaks.length;
     peaks.forEach((p, i) => {
-      const bh = Math.max(2, p * (h - 2));
-      ctx.fillRect(i * bw, h - bh, Math.max(1, bw - 1), bh);
+      const bh = Math.max(2, p * (h - 6));
+      ctx.fillRect(i * bw, (h - bh) / 2, Math.max(1, bw - 1), bh);
     });
   }
 
-  function renderVersionPills() {
+  function renderFxLane(dur) {
+    const lane = $('fx-lane');
+    lane.innerHTML = '';
     if (!state.current) return;
-    const bar = $('version-bar');
-    bar.innerHTML = '';
-    const cmpSel = $('compare-select');
-    cmpSel.innerHTML = '';
-
+    const safeDur = Math.max(0.1, dur);
     for (const v of state.current.versions) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `ver-pill ${v.version === state.activeVersion ? 'active' : ''}`;
-      btn.textContent = `v${v.version}`;
-      btn.title = v.label;
-      btn.onclick = async () => {
-        await apiJson(`/api/projects/${encodeURIComponent(state.current.id)}/active`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ version: v.version }),
-        });
-        await loadVersionMedia(v.version, $('video-main').currentTime || 0);
+      if (v.version === 0 || !v.anchor) continue;
+      const s = Math.max(0, Math.min(safeDur, v.anchor.start_sec));
+      const e = Math.max(s + 0.1, Math.min(safeDur, v.anchor.end_sec));
+      const blk = document.createElement('div');
+      blk.className = 'fx-block';
+      blk.style.left = `${(s / safeDur) * 100}%`;
+      blk.style.width = `${Math.max(3, ((e - s) / safeDur) * 100)}%`;
+      blk.textContent = `v${v.version} · ${v.prompt}`;
+      blk.title = `${v.label} (${s.toFixed(2)}s–${e.toFixed(2)}s)`;
+      blk.onclick = (ev) => {
+        ev.stopPropagation();
+        loadVersionMedia(v.version, s);
       };
-      bar.appendChild(btn);
-
-      const opt = document.createElement('option');
-      opt.value = String(v.version);
-      opt.textContent = `A = v${v.version}`;
-      cmpSel.appendChild(opt);
+      lane.appendChild(blk);
     }
-    cmpSel.value = String(state.compareVersion);
-  }
-
-  function syncCompareSource() {
-    if (!state.current) return;
-    const on = state.compareOn && state.current.versions.length > 1;
-    $('compare-layer').classList.toggle('hidden', !on);
-    $('compare-divider').classList.toggle('hidden', !on);
-    $('compare-tag-b').classList.toggle('hidden', !on);
-    $('compare-select').classList.toggle('hidden', !on);
-    $('btn-compare').textContent = on ? `对比 A/B：开` : `对比 A/B：关`;
-    if (!on) return;
-
-    const pid = encodeURIComponent(state.current.id);
-    const cmpVid = $('video-compare');
-    cmpVid.src = `/api/projects/${pid}/versions/${state.compareVersion}/video`;
-    cmpVid.currentTime = $('video-main').currentTime || 0;
-    $('compare-label-a').textContent = `A · v${state.compareVersion}`;
-    $('compare-tag-b').textContent = `B · v${state.activeVersion}`;
-    applyCompareSplit();
-  }
-
-  function applyCompareSplit() {
-    const pct = Math.round(state.compareSplit * 100);
-    $('compare-layer').style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
-    $('compare-divider').style.left = `${pct}%`;
   }
 
   function updateTimelineUI() {
@@ -257,16 +262,18 @@
     const dur = Math.max(0.01, $('video-main').duration || (ver ? ver.metadata.duration_sec : 1));
     const cur = $('video-main').currentTime || 0;
 
-    $('timecode-readout').textContent = `${fmtTime(cur)} / ${fmtTime(dur)}`;
-    $('playhead-line').style.left = `${(cur / dur) * 100}%`;
+    $('tc-readout').textContent = `${fmtTime(cur)} / ${fmtTime(dur)}`;
+    $('playhead').style.left = `${(cur / dur) * 100}%`;
 
     const sPct = (state.startSec / dur) * 100;
     const ePct = (state.endSec / dur) * 100;
-    const band = $('selection-band');
-    band.style.left = `${sPct}%`;
-    band.style.width = `${Math.max(0.5, ePct - sPct)}%`;
+    const br = $('sel-bracket');
+    br.style.left = `${sPct}%`;
+    br.style.width = `${Math.max(0.4, ePct - sPct)}%`;
 
-    $('selection-readout').textContent = `选段 ${state.startSec.toFixed(2)}s → ${state.endSec.toFixed(2)}s (${(state.endSec - state.startSec).toFixed(2)}s)`;
+    $('inp-start-sec').value = state.startSec.toFixed(3);
+    $('inp-end-sec').value = state.endSec.toFixed(3);
+    $('sel-dur-box').textContent = `${Math.max(0, state.endSec - state.startSec).toFixed(3)}s`;
 
     const ml = $('markers-layer');
     ml.innerHTML = '';
@@ -277,29 +284,27 @@
       pin.setAttribute('data-label', mk.label);
       ml.appendChild(pin);
     }
-    updateAnchorCard();
+    updateInspector();
   }
 
-  function updateBoxOverlayUI() {
-    const rectEl = $('box-rect');
+  function updateBoxUI() {
+    const rect = $('box-rect');
     const clearBtn = $('btn-clear-box');
     const ver = currentVerObj();
     if (!state.normBox || !ver) {
-      rectEl.classList.add('hidden');
+      rect.classList.add('hidden');
       clearBtn.classList.add('hidden');
-      updateAnchorCard();
+      updateInspector();
       return;
     }
     const { x0, y0, x1, y1 } = state.normBox;
-    const l = Math.min(x0, x1);
-    const t = Math.min(y0, y1);
-    const w = Math.abs(x1 - x0);
-    const h = Math.abs(y1 - y0);
-    rectEl.style.left = `${l * 100}%`;
-    rectEl.style.top = `${t * 100}%`;
-    rectEl.style.width = `${w * 100}%`;
-    rectEl.style.height = `${h * 100}%`;
-    rectEl.classList.remove('hidden');
+    const l = Math.min(x0, x1), t = Math.min(y0, y1);
+    const w = Math.abs(x1 - x0), h = Math.abs(y1 - y0);
+    rect.style.left = `${l * 100}%`;
+    rect.style.top = `${t * 100}%`;
+    rect.style.width = `${w * 100}%`;
+    rect.style.height = `${h * 100}%`;
+    rect.classList.remove('hidden');
     clearBtn.classList.remove('hidden');
 
     const pxX = Math.round(l * ver.metadata.width) & ~1;
@@ -307,19 +312,12 @@
     const pxW = Math.max(16, Math.round(w * ver.metadata.width) & ~1);
     const pxH = Math.max(16, Math.round(h * ver.metadata.height) & ~1);
     $('box-coord-tag').textContent = `${pxW}×${pxH} @(${pxX},${pxY})`;
-    updateAnchorCard();
+    updateInspector();
   }
 
-  function updateAnchorCard() {
+  function updateInspector() {
     const ver = currentVerObj();
-    if (!ver) {
-      $('anchor-range-badge').textContent = '未加载视频';
-      $('anchor-chips').innerHTML = '';
-      return;
-    }
-    $('anchor-range-badge').textContent =
-      `v${ver.version} · ${state.startSec.toFixed(2)}s → ${state.endSec.toFixed(2)}s`;
-
+    if (!ver) return;
     const chips = [];
     if (state.normBox) {
       const l = Math.min(state.normBox.x0, state.normBox.x1);
@@ -328,47 +326,257 @@
       const pxH = Math.round(Math.abs(state.normBox.y1 - state.normBox.y0) * ver.metadata.height) & ~1;
       const pxX = Math.round(l * ver.metadata.width) & ~1;
       const pxY = Math.round(t * ver.metadata.height) & ~1;
-      chips.push(`<span class="chip chip-blue">📐 框选 ${pxW}×${pxH}@(${pxX},${pxY})</span>`);
+      chips.push(`<span class="nle-tag tag-astra">📐 ${pxW}×${pxH}@(${pxX},${pxY})</span>`);
     } else {
-      chips.push(`<span class="chip">全画幅</span>`);
+      chips.push(`<span class="nle-tag">全画幅</span>`);
     }
-    if (state.markers.length) {
-      chips.push(`<span class="chip chip-rust">📍 ${state.markers.length} 个标记点</span>`);
-    }
-    if (state.selectedAttIds.size) {
-      chips.push(`<span class="chip chip-green">📎 ${state.selectedAttIds.size} 个多模态附件</span>`);
-    }
-    $('anchor-chips').innerHTML = chips.join('');
+    if (state.markers.length) chips.push(`<span class="nle-tag">📍 ${state.markers.length} 标记</span>`);
+    if (state.current.assets.length) chips.push(`<span class="nle-tag">🎞️ ${state.current.assets.length} 素材可见</span>`);
+    if (state.current.context_projects.length) chips.push(`<span class="nle-tag">📁 ${state.current.context_projects.length} 关联工程可见</span>`);
+    $('inspector-chips').innerHTML = chips.join('');
   }
 
-  function renderAttachmentStrip() {
-    const strip = $('attachment-strip');
-    if (!state.current || !state.selectedAttIds.size) {
+  // ---- Left Dock Renderers ----
+  function renderMediaBin() {
+    const list = $('bin-list');
+    const assets = state.current?.assets || [];
+    $('cnt-bin').textContent = String(assets.length);
+    if (!assets.length) {
+      list.innerHTML = '<div class="dock-empty">本工程素材库为空。上传的 Logo、BGM、录音、参考帧会持久绑定在这条 MP4 工程中。</div>';
+      return;
+    }
+    list.innerHTML = '';
+    const pid = encodeURIComponent(state.current.id);
+    for (const a of [...assets].reverse()) {
+      const pinned = state.pinnedAssetIds.has(a.id);
+      const card = document.createElement('div');
+      card.className = `bin-card ${pinned ? 'pinned' : ''}`;
+      const url = `/api/projects/${pid}/assets/${a.id}`;
+      const isImg = a.kind === 'image' || a.kind === 'frame';
+      const isAud = a.kind === 'audio' || a.kind === 'voiceover';
+      const iconMap = { broll: '🎞️', subtitle: '📝', audio: '🎵', voiceover: '🎤' };
+      card.innerHTML = `
+        <div class="bin-card-top">
+          ${isImg ? `<img class="bin-thumb" src="${url}" alt="" />` : `<div class="bin-icon">${iconMap[a.kind] || '📎'}</div>`}
+          <div class="bin-meta">
+            <div class="bin-name" title="${a.filename}">${a.filename}</div>
+            <div class="bin-sub">${a.kind} · ${fmtSize(a.size_bytes)}</div>
+          </div>
+        </div>
+        ${isAud ? `<audio class="bin-audio" controls preload="none" src="${url}"></audio>` : ''}
+        <div class="row-gap">
+          <button class="nle-btn nle-btn-xs btn-pin" type="button">${pinned ? '✓ 已引用' : '+ 引用 @素材'}</button>
+          <button class="nle-btn nle-btn-xs nle-btn-danger btn-del push-right" type="button">删</button>
+        </div>
+      `;
+      if (isImg) {
+        card.querySelector('.bin-thumb').onclick = () => showInspect(a.filename, `<img src="${url}" style="width:100%;border-radius:6px" />`);
+      }
+      card.querySelector('.btn-pin').onclick = () => {
+        if (state.pinnedAssetIds.has(a.id)) state.pinnedAssetIds.delete(a.id);
+        else {
+          state.pinnedAssetIds.add(a.id);
+          insertAtMention(`@${a.filename}`);
+        }
+        renderMediaBin();
+        renderPinnedStrip();
+      };
+      card.querySelector('.btn-del').onclick = async () => {
+        state.pinnedAssetIds.delete(a.id);
+        state.current = await api(`/api/projects/${pid}/assets/${a.id}`, { method: 'DELETE' });
+        renderMediaBin();
+        renderPinnedStrip();
+        updateInspector();
+      };
+      list.appendChild(card);
+    }
+  }
+
+  function renderContextProjects() {
+    const list = $('ctx-list');
+    const ctxs = state.current?.context_projects || [];
+    $('cnt-ctx').textContent = String(ctxs.length);
+    if (!ctxs.length) {
+      list.innerHTML = '<div class="dock-empty">挂载代码仓、实验数据或文档库后，Astra 可直接读取真实指标、公式与图表作为视频补充材料。</div>';
+      return;
+    }
+    list.innerHTML = '';
+    const pid = encodeURIComponent(state.current.id);
+    for (const c of ctxs) {
+      const pinned = state.pinnedCtxIds.has(c.id);
+      const card = document.createElement('div');
+      card.className = `bin-card ${pinned ? 'pinned' : ''}`;
+      card.innerHTML = `
+        <div class="bin-name">📁 ${c.label}</div>
+        <div class="bin-sub mono" title="${c.path}">${c.path}</div>
+        ${c.note ? `<div class="bin-sub">${c.note}</div>` : ''}
+        <div class="row-gap">
+          <button class="nle-btn nle-btn-xs btn-pin" type="button">${pinned ? '✓ 已重点引用' : '+ 引用 @工程'}</button>
+          <button class="nle-btn nle-btn-xs nle-btn-danger btn-del push-right" type="button">解绑</button>
+        </div>
+      `;
+      card.querySelector('.btn-pin').onclick = () => {
+        if (state.pinnedCtxIds.has(c.id)) state.pinnedCtxIds.delete(c.id);
+        else {
+          state.pinnedCtxIds.add(c.id);
+          insertAtMention(`@${c.label}`);
+        }
+        renderContextProjects();
+        renderPinnedStrip();
+      };
+      card.querySelector('.btn-del').onclick = async () => {
+        state.pinnedCtxIds.delete(c.id);
+        state.current = await api(`/api/projects/${pid}/context-projects/${c.id}`, { method: 'DELETE' });
+        renderContextProjects();
+        renderPinnedStrip();
+        updateInspector();
+      };
+      list.appendChild(card);
+    }
+  }
+
+  function renderVersionStrip() {
+    if (!state.current) return;
+    const strip = $('version-strip');
+    const cmpSel = $('compare-select');
+    strip.innerHTML = '';
+    cmpSel.innerHTML = '';
+    for (const v of state.current.versions) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `ver-btn ${v.version === state.activeVersion ? 'active' : ''}`;
+      b.textContent = `v${v.version}`;
+      b.title = v.label;
+      b.onclick = async () => {
+        await api(`/api/projects/${encodeURIComponent(state.current.id)}/active`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ version: v.version }),
+        });
+        await loadVersionMedia(v.version, $('video-main').currentTime || 0);
+      };
+      strip.appendChild(b);
+
+      const opt = document.createElement('option');
+      opt.value = String(v.version);
+      opt.textContent = `A = v${v.version}`;
+      cmpSel.appendChild(opt);
+    }
+    cmpSel.value = String(state.compareVersion);
+  }
+
+  function renderCutsTab() {
+    const list = $('cuts-list');
+    const vers = state.current?.versions || [];
+    $('cnt-cuts').textContent = String(vers.length);
+    if (!vers.length) return;
+    list.innerHTML = '';
+    const pid = encodeURIComponent(state.current.id);
+    for (const v of [...vers].reverse()) {
+      const m = v.metadata;
+      const card = document.createElement('div');
+      card.className = `bin-card ${v.version === state.activeVersion ? 'pinned' : ''}`;
+      card.innerHTML = `
+        <div class="bin-name">${v.label}</div>
+        <div class="bin-sub mono">${m.width}×${m.height} · ${m.duration_sec.toFixed(2)}s · ${fmtSize(m.size_bytes)} ${v.reasoning_effort ? `· ${v.reasoning_effort}` : ''}</div>
+        <div class="row-gap">
+          <button class="nle-btn nle-btn-xs btn-use" type="button">${v.version === state.activeVersion ? '当前' : '加载'}</button>
+          <button class="nle-btn nle-btn-xs btn-cmp" type="button">对比 A</button>
+          ${v.has_script ? '<button class="nle-btn nle-btn-xs btn-sc" type="button">cut.sh</button>' : ''}
+          ${v.has_storyboard ? '<button class="nle-btn nle-btn-xs btn-sb" type="button">拼图</button>' : ''}
+        </div>
+      `;
+      card.querySelector('.btn-use').onclick = () => loadVersionMedia(v.version, 0);
+      card.querySelector('.btn-cmp').onclick = () => {
+        state.compareVersion = v.version;
+        state.compareOn = true;
+        syncCompare();
+      };
+      const sb = card.querySelector('.btn-sb');
+      if (sb) sb.onclick = () => showInspect(`v${v.version} 审片接触表`, `<img src="/api/projects/${pid}/versions/${v.version}/storyboard" style="width:100%;border-radius:6px" />`);
+      const sc = card.querySelector('.btn-sc');
+      if (sc) sc.onclick = async () => {
+        const txt = await (await fetch(`/api/projects/${pid}/versions/${v.version}/script`)).text();
+        const pre = document.createElement('pre');
+        pre.className = 'code-pre';
+        pre.textContent = txt;
+        showInspect(`v${v.version} 可复现剪辑脚本 (cut.sh)`, pre.outerHTML);
+      };
+      list.appendChild(card);
+    }
+  }
+
+  // ---- Persistent Right Director Thread ----
+  function renderDirectorFeed() {
+    const feed = $('director-feed');
+    const msgs = state.current?.messages || [];
+    if (!msgs.length) {
+      feed.innerHTML = `
+        <div class="director-empty">
+          <div class="director-empty-title">持久导演线程 · Codex Astra (≥ High)</div>
+          <p class="muted">选好下方时间轴区间、在画面框选区域、或在左侧挂载参考工程与素材，直接发自然语言指令即可执行手术刀级 FFmpeg 渲染。</p>
+        </div>`;
+      return;
+    }
+    feed.innerHTML = '';
+    const pid = encodeURIComponent(state.current.id);
+    for (const m of msgs) {
+      const div = document.createElement('div');
+      div.className = `dmsg ${m.role === 'user' ? 'dmsg-user' : m.role === 'error' ? 'dmsg-error' : ''}`;
+      const badge = m.role === 'user' ? '你' : m.role === 'error' ? '渲染错误' : `Astra (${m.reasoning_effort || 'high'})`;
+      const meta = `${m.anchor_summary || ''}${m.elapsed_ms ? ` · ${(m.elapsed_ms / 1000).toFixed(1)}s` : ''}`;
+      let extra = '';
+      if (m.role === 'director' && m.version != null) {
+        extra = `<img class="dmsg-sb" src="/api/projects/${pid}/versions/${m.version}/storyboard" alt="storyboard" />`;
+      }
+      div.innerHTML = `
+        <div class="dmsg-head"><strong>${badge}</strong><span class="mono">${meta}</span></div>
+        <div class="dmsg-body"></div>
+        ${extra}
+      `;
+      div.querySelector('.dmsg-body').textContent = m.text;
+      const img = div.querySelector('.dmsg-sb');
+      if (img) img.onclick = () => showInspect(`v${m.version} 审片接触表`, `<img src="${img.src}" style="width:100%;border-radius:6px" />`);
+      feed.appendChild(div);
+    }
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function renderPinnedStrip() {
+    const strip = $('pinned-strip');
+    if (!state.current || (!state.pinnedAssetIds.size && !state.pinnedCtxIds.size)) {
       strip.classList.add('hidden');
       strip.innerHTML = '';
       return;
     }
     strip.classList.remove('hidden');
     strip.innerHTML = '';
-    const pid = encodeURIComponent(state.current.id);
-    for (const aid of state.selectedAttIds) {
-      const att = state.current.attachments.find((a) => a.id === aid);
-      if (!att) continue;
-      const chip = document.createElement('span');
-      chip.className = 'att-chip';
-      const isImg = att.kind === 'image' || att.kind === 'frame_snapshot';
-      chip.innerHTML = `
-        ${isImg ? `<img src="/api/projects/${pid}/attachments/${att.id}" alt="" />` : ''}
-        <span>[${att.kind}] ${att.filename}</span>
-        <button type="button" title="从本次提示移除">✕</button>
-      `;
-      chip.querySelector('button').onclick = () => {
-        state.selectedAttIds.delete(aid);
-        renderAttachmentStrip();
-        updateAnchorCard();
-      };
-      strip.appendChild(chip);
+    for (const aid of state.pinnedAssetIds) {
+      const a = state.current.assets.find((x) => x.id === aid);
+      if (!a) continue;
+      const sp = document.createElement('span');
+      sp.className = 'pin-chip';
+      sp.innerHTML = `<span>@${a.filename}</span><button type="button">✕</button>`;
+      sp.querySelector('button').onclick = () => { state.pinnedAssetIds.delete(aid); renderMediaBin(); renderPinnedStrip(); };
+      strip.appendChild(sp);
     }
+    for (const cid of state.pinnedCtxIds) {
+      const c = state.current.context_projects.find((x) => x.id === cid);
+      if (!c) continue;
+      const sp = document.createElement('span');
+      sp.className = 'pin-chip pin-chip-ctx';
+      sp.innerHTML = `<span>📁 @${c.label}</span><button type="button">✕</button>`;
+      sp.querySelector('button').onclick = () => { state.pinnedCtxIds.delete(cid); renderContextProjects(); renderPinnedStrip(); };
+      strip.appendChild(sp);
+    }
+  }
+
+  function insertAtMention(token) {
+    const ta = $('prompt-input');
+    if (!ta.value.includes(token)) {
+      ta.value = ta.value ? `${ta.value} ${token} ` : `${token} `;
+    }
+    ta.focus();
   }
 
   function buildAnchorPayload() {
@@ -379,125 +587,71 @@
       norm_box: state.normBox,
       playhead_sec: Number(($('video-main').currentTime || 0).toFixed(3)),
       markers: state.markers,
-      attachment_ids: Array.from(state.selectedAttIds),
+      pinned_asset_ids: Array.from(state.pinnedAssetIds),
+      pinned_context_ids: Array.from(state.pinnedCtxIds),
     };
   }
 
-  // ---- Versions & Jobs Rendering ----
-  function renderVersionsTab() {
-    const list = $('versions-list');
-    if (!state.current || !state.current.versions.length) {
-      list.innerHTML = '<div class="empty">导入视频后显示版本历史。</div>';
-      return;
-    }
-    list.innerHTML = '';
+  function syncCompare() {
+    if (!state.current) return;
+    const on = state.compareOn && state.current.versions.length > 1;
+    $('compare-layer').classList.toggle('hidden', !on);
+    $('compare-divider').classList.toggle('hidden', !on);
+    $('compare-label-b').classList.toggle('hidden', !on);
+    $('compare-select').classList.toggle('hidden', !on);
+    $('btn-compare').textContent = on ? 'A/B 对比：开' : 'A/B 对比：关';
+    $('btn-compare').classList.toggle('active', on);
+    if (!on) return;
     const pid = encodeURIComponent(state.current.id);
-    const vers = [...state.current.versions].reverse();
-    for (const v of vers) {
-      const card = document.createElement('div');
-      card.className = 'ver-card';
-      const m = v.metadata;
-      card.innerHTML = `
-        <div class="msg-head">
-          <strong>${v.label}</strong>
-          <span class="chip">${v.engine}</span>
-        </div>
-        <div class="meta">${m.width}×${m.height} · ${m.duration_sec.toFixed(2)}s · ${m.codec} · ${fmtSize(m.size_bytes)} ${v.elapsed_ms ? `· ${(v.elapsed_ms/1000).toFixed(1)}s` : ''}</div>
-        <div class="row-tight" style="margin-top:8px">
-          <button class="btn btn-sm btn-use" type="button">${v.version === state.activeVersion ? '当前版本' : '切换至此版'}</button>
-          <button class="btn btn-sm btn-cmp" type="button">设为对比 A</button>
-          ${v.has_script ? '<button class="btn btn-sm btn-script" type="button">看 cut.sh</button>' : ''}
-          ${v.has_storyboard ? '<button class="btn btn-sm btn-sb" type="button">看接触表</button>' : ''}
-        </div>
-      `;
-      card.querySelector('.btn-use').onclick = () => loadVersionMedia(v.version, 0);
-      card.querySelector('.btn-cmp').onclick = () => {
-        state.compareVersion = v.version;
-        state.compareOn = true;
-        syncCompareSource();
-      };
-      const sbBtn = card.querySelector('.btn-sb');
-      if (sbBtn) {
-        sbBtn.onclick = () => showInspectModal(`v${v.version} 审片接触表`, `<img src="/api/projects/${pid}/versions/${v.version}/storyboard" style="width:100%;border-radius:8px" />`);
-      }
-      const scBtn = card.querySelector('.btn-script');
-      if (scBtn) {
-        scBtn.onclick = async () => {
-          const res = await fetch(`/api/projects/${pid}/versions/${v.version}/script`);
-          const txt = await res.text();
-          const pre = document.createElement('pre');
-          pre.className = 'code-pre';
-          pre.textContent = txt;
-          showInspectModal(`v${v.version} 可复现脚本 (cut.sh)`, pre.outerHTML);
-        };
-      }
-      list.appendChild(card);
-    }
+    const cmp = $('video-compare');
+    cmp.src = `/api/projects/${pid}/versions/${state.compareVersion}/video`;
+    cmp.currentTime = $('video-main').currentTime || 0;
+    $('compare-label-a').textContent = `A · v${state.compareVersion}`;
+    $('compare-label-b').textContent = `B · v${state.activeVersion}`;
+    applyCompareSplit();
   }
 
+  function applyCompareSplit() {
+    const pct = Math.round(state.compareSplit * 100);
+    $('compare-layer').style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+    $('compare-divider').style.left = `${pct}%`;
+  }
+
+  // ---- Jobs & Live SSE ----
   async function refreshJobs() {
-    const data = await apiJson('/api/jobs');
-    state.jobs = data.jobs || [];
-    renderJobs();
+    const d = await api('/api/jobs');
+    state.jobs = d.jobs || [];
+    renderLiveJobBanner();
   }
 
-  function renderJobs() {
-    const list = $('jobs-list');
-    const running = state.jobs.filter((j) => j.status === 'running').length;
-    const badge = $('jobs-badge');
-    badge.textContent = String(running);
-    badge.classList.toggle('hidden', running === 0);
-    if (running > 0) {
-      setGlobalLight('amber', `执行中 (${running})`);
-    } else {
-      setGlobalLight('green', '就绪');
-    }
-
-    if (!state.jobs.length) {
-      list.innerHTML = '<div class="empty">暂无剪辑任务。</div>';
+  function renderLiveJobBanner() {
+    const active = state.jobs.find((j) => j.status === 'running' && (!state.current || j.project_id === state.current.id));
+    const bar = $('live-job-bar');
+    if (!active) {
+      bar.classList.add('hidden');
+      setGlobalStatus('ok', '就绪');
       return;
     }
-    list.innerHTML = '';
-    for (const j of state.jobs) {
-      const card = document.createElement('div');
-      card.className = 'job-card';
-      const stepsHtml = (j.steps || [])
-        .map(
-          (s) => `
-        <div class="step-row">
-          <span class="led led-${s.light}"></span>
-          <span class="meta">${s.ts}</span>
-          <span><strong>${s.label}</strong> ${s.detail ? `<span class="meta">· ${s.detail}</span>` : ''}</span>
-        </div>`
-        )
-        .join('');
-      card.innerHTML = `
-        <div class="msg-head">
-          <span><span class="led led-${j.light} ${j.status === 'running' ? 'pulse' : ''}"></span> <strong>${j.id}</strong> · ${j.anchor_summary}</span>
-          <span class="meta">${j.status}</span>
-        </div>
-        <div class="meta">${j.prompt}</div>
-        ${stepsHtml}
-      `;
-      list.appendChild(card);
-    }
+    setGlobalStatus('amber', `Astra (${active.reasoning_effort}) 剪辑中…`);
+    bar.classList.remove('hidden');
+    const last = active.steps[active.steps.length - 1];
+    bar.innerHTML = `
+      <div><span class="dot dot-${active.light} pulse"></span> <strong>${active.id}</strong> · ${active.current_step}</div>
+      <div class="muted mono">${last ? `${last.ts} · ${last.detail}` : active.anchor_summary}</div>
+    `;
   }
 
-  // ---- SSE Live Events ----
   function connectSSE() {
     const es = new EventSource('/api/events');
-    es.addEventListener('job_update', (ev) => {
+    es.addEventListener('job_update', async (ev) => {
       const job = JSON.parse(ev.data);
       const idx = state.jobs.findIndex((x) => x.id === job.id);
       if (idx >= 0) state.jobs[idx] = job;
       else state.jobs.unshift(job);
-      renderJobs();
-      if (job.status === 'done' && job.reply) {
-        const pid = encodeURIComponent(job.project_id);
-        const sbImg = `<img class="sb-preview" src="/api/projects/${pid}/versions/${job.target_version}/storyboard?t=${Date.now()}" alt="storyboard" />`;
-        appendFeed('agent', `${job.id} · v${job.target_version} (${(job.elapsed_ms / 1000).toFixed(1)}s)`, job.reply, sbImg);
-      } else if (job.status === 'error') {
-        appendFeed('agent', `${job.id} · 失败`, job.error);
+      renderLiveJobBanner();
+      if ((job.status === 'done' || job.status === 'error') && state.current && job.project_id === state.current.id) {
+        await loadProject(state.current.id, true);
+        await refreshProjects(state.current.id);
       }
     });
     es.addEventListener('version_created', async (ev) => {
@@ -507,11 +661,10 @@
       }
       await refreshProjects(state.current ? state.current.id : null);
     });
-    es.addEventListener('jobs_changed', () => refreshJobs());
   }
 
-  // ---- Modals & Config ----
-  function showInspectModal(title, bodyHtml) {
+  // ---- Uploads, Import, Frame Snap, Voice ----
+  function showInspect(title, bodyHtml) {
     $('inspect-title').textContent = title;
     $('inspect-body').innerHTML = bodyHtml;
     $('inspect-modal').classList.remove('hidden');
@@ -520,99 +673,108 @@
   async function openImportModal() {
     $('import-modal').classList.remove('hidden');
     try {
-      const d = await apiJson('/api/local-videos');
-      const sec = $('local-videos-section');
+      const d = await api('/api/local-videos');
+      const box = $('local-videos-box');
       const list = $('local-videos-list');
       if (d.files && d.files.length) {
-        sec.classList.remove('hidden');
+        box.classList.remove('hidden');
         list.innerHTML = '';
         for (const f of d.files) {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'btn';
-          btn.textContent = `🎬 ${f.name} (${fmtSize(f.size_bytes)})`;
-          btn.onclick = () => importByPath(f.path);
-          list.appendChild(btn);
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'nle-btn nle-btn-xs';
+          b.textContent = `🎬 ${f.name} (${fmtSize(f.size_bytes)})`;
+          b.onclick = () => importByPath(f.path, '');
+          list.appendChild(b);
         }
       } else {
-        sec.classList.add('hidden');
+        box.classList.add('hidden');
       }
     } catch {}
   }
 
-  async function importByPath(path) {
-    setGlobalLight('blue', '导入并生成胶片条…');
+  async function importByPath(path, title) {
+    setGlobalStatus('blue', '导入母片并构建时间轴…');
     try {
-      const proj = await apiJson('/api/projects/import', {
+      const proj = await api('/api/projects/import', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path }),
+        body: JSON.stringify({ path, title: title || undefined }),
       });
       $('import-modal').classList.add('hidden');
       await refreshProjects(proj.id);
-      setGlobalLight('green', '就绪');
+      setGlobalStatus('ok', '就绪');
     } catch (e) {
-      setGlobalLight('red', '导入失败');
+      setGlobalStatus('red', '导入失败');
       alert(`导入失败: ${e.message}`);
     }
   }
 
-  async function uploadVideoFile(file) {
-    setGlobalLight('blue', `上传 ${file.name}…`);
+  async function uploadPrimaryVideo(file) {
+    setGlobalStatus('blue', `上传 ${file.name}…`);
     try {
       const fd = new FormData();
       fd.append('file', file);
-      const proj = await apiJson('/api/projects/upload', { method: 'POST', body: fd });
+      const proj = await api('/api/projects/upload', { method: 'POST', body: fd });
       $('import-modal').classList.add('hidden');
       await refreshProjects(proj.id);
-      setGlobalLight('green', '就绪');
+      setGlobalStatus('ok', '就绪');
     } catch (e) {
-      setGlobalLight('red', '上传失败');
+      setGlobalStatus('red', '上传失败');
       alert(`上传失败: ${e.message}`);
     }
   }
 
-  async function uploadAttachment(file, kind, note = '') {
-    if (!state.current) return alert('请先导入视频项目');
+  async function uploadBinAsset(file, kind, note = '', autoPin = true) {
+    if (!state.current) return alert('请先新建或打开一个视频工程');
     const fd = new FormData();
     fd.append('kind', kind);
     fd.append('note', note);
     fd.append('file', file);
-    const rec = await apiJson(`/api/projects/${encodeURIComponent(state.current.id)}/attachments`, {
+    const rec = await api(`/api/projects/${encodeURIComponent(state.current.id)}/assets`, {
       method: 'POST',
       body: fd,
     });
-    state.current.attachments.push(rec);
-    state.selectedAttIds.add(rec.id);
-    renderAttachmentStrip();
-    updateAnchorCard();
+    state.current.assets.push(rec);
+    if (autoPin) {
+      state.pinnedAssetIds.add(rec.id);
+    }
+    renderMediaBin();
+    renderPinnedStrip();
+    updateInspector();
+    return rec;
   }
 
-  async function loadConfigForm() {
-    const cfg = await apiJson('/api/config');
-    $('cfg-backend').value = cfg.agent_backend;
-    $('cfg-provider').value = cfg.t3_provider;
-    $('cfg-model').value = cfg.t3_model;
-    $('cfg-nvenc').checked = !!cfg.prefer_nvenc;
-    $('cfg-font').value = cfg.font_path || '';
-    $('cfg-watch').value = (cfg.watch_dirs || []).join('\n');
+  async function captureFrameToBin(autoPin) {
+    if (!state.current) return;
+    const t = $('video-main').currentTime || 0;
+    const rec = await api(`/api/projects/${encodeURIComponent(state.current.id)}/capture-frame`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version: state.activeVersion, time_sec: t }),
+    });
+    state.current.assets.push(rec);
+    if (autoPin) {
+      state.pinnedAssetIds.add(rec.id);
+      insertAtMention(`@${rec.filename}`);
+    }
+    renderMediaBin();
+    renderPinnedStrip();
+    updateInspector();
   }
 
-  // ---- Voice Recording (MediaRecorder + optional Web Speech) ----
-  async function toggleVoiceRecording() {
+  async function toggleVoice() {
     const btn = $('btn-voice');
-    const status = $('voice-status');
+    const tag = $('voice-rec-tag');
     if (state.mediaRecorder && state.mediaRecorder.state === 'recording') {
       state.mediaRecorder.stop();
-      if (state.speechRec) {
-        try { state.speechRec.stop(); } catch {}
-      }
-      btn.classList.remove('btn-recording');
-      btn.textContent = '🎤 语音';
-      status.classList.add('hidden');
+      if (state.speechRec) { try { state.speechRec.stop(); } catch {} }
+      btn.classList.remove('nle-btn-rec');
+      btn.textContent = '🎤 语音输入/配音';
+      tag.classList.add('hidden');
       return;
     }
-    if (!state.current) return alert('请先导入视频项目');
+    if (!state.current) return alert('请先新建或打开一个视频工程');
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       state.audioChunks = [];
@@ -623,11 +785,10 @@
         stream.getTracks().forEach((t) => t.stop());
         const blob = new Blob(state.audioChunks, { type: mr.mimeType || 'audio/webm' });
         const f = new File([blob], `voice_${Date.now()}.webm`, { type: blob.type });
-        await uploadAttachment(f, 'voice_note', '用户麦克风录制的语音指令或选段配音素材');
+        await uploadBinAsset(f, 'voiceover', '麦克风录制语音指令或选段配音', true);
       };
       mr.start();
 
-      // Optional live browser Speech-to-Text into prompt textarea
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
       if (SR) {
         const sr = new SR();
@@ -642,354 +803,327 @@
         try { sr.start(); state.speechRec = sr; } catch {}
       }
 
-      btn.classList.add('btn-recording');
+      btn.classList.add('nle-btn-rec');
       btn.textContent = '⏹ 停止录音';
-      status.classList.remove('hidden');
+      tag.classList.remove('hidden');
     } catch (err) {
       alert(`无法开启麦克风: ${err.message}`);
     }
   }
 
-  // ---- Bind All UI Interactions ----
+  async function loadConfigForm() {
+    const cfg = await api('/api/config');
+    $('cfg-backend').value = cfg.agent_backend;
+    $('cfg-model').value = cfg.model;
+    $('cfg-effort').value = cfg.reasoning_effort === 'xhigh' ? 'xhigh' : 'high';
+    $('cfg-nvenc').checked = !!cfg.prefer_nvenc;
+    $('cfg-font').value = cfg.font_path || '';
+    $('cfg-watch').value = (cfg.watch_dirs || []).join('\n');
+  }
+
+  // ---- Events ----
   function bindEvents() {
-    $('btn-theme').onclick = () => {
-      const cur = document.documentElement.getAttribute('data-theme') || 'dark';
-      const next = cur === 'dark' ? 'light' : 'dark';
-      document.documentElement.setAttribute('data-theme', next);
-      localStorage.setItem('vs_theme', next);
-    };
+    document.querySelectorAll('[data-close]').forEach((el) => {
+      el.onclick = () => $(el.dataset.close).classList.add('hidden');
+    });
 
-    $('project-select').onchange = (e) => {
-      if (e.target.value) loadProject(e.target.value);
-    };
-
+    $('project-select').onchange = (e) => { if (e.target.value) loadProject(e.target.value); };
     $('btn-open-import').onclick = openImportModal;
     $('btn-empty-import').onclick = openImportModal;
-    $('btn-close-modal').onclick = () => $('import-modal').classList.add('hidden');
-    $('modal-backdrop').onclick = () => $('import-modal').classList.add('hidden');
-    $('btn-close-inspect').onclick = () => $('inspect-modal').classList.add('hidden');
-    $('inspect-backdrop').onclick = () => $('inspect-modal').classList.add('hidden');
+    $('btn-open-settings').onclick = () => $('settings-modal').classList.remove('hidden');
 
-    const dz = $('dropzone-video');
-    dz.onclick = () => $('inp-upload-video').click();
-    dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('dragover'); };
-    dz.ondragleave = () => dz.classList.remove('dragover');
-    dz.ondrop = (e) => {
-      e.preventDefault();
-      dz.classList.remove('dragover');
-      if (e.dataTransfer.files[0]) uploadVideoFile(e.dataTransfer.files[0]);
-    };
-    $('inp-upload-video').onchange = (e) => {
-      if (e.target.files[0]) uploadVideoFile(e.target.files[0]);
-      e.target.value = '';
-    };
-    $('import-path-form').onsubmit = (e) => {
-      e.preventDefault();
-      const p = $('inp-import-path').value.trim();
-      if (p) importByPath(p);
-    };
-
-    // Tabs
-    const tabs = [
-      ['tab-edit', 'panel-edit'],
-      ['tab-jobs', 'panel-jobs'],
-      ['tab-versions', 'panel-versions'],
-      ['tab-cfg', 'panel-cfg'],
-    ];
-    tabs.forEach(([tid, pid]) => {
-      $(tid).onclick = () => {
-        tabs.forEach(([t, p]) => {
-          $(t).classList.toggle('active', t === tid);
-          $(p).classList.toggle('active', p === pid);
+    // Left Dock Tabs
+    const ltabs = [['ltab-bin', 'lpanel-bin'], ['ltab-ctx', 'lpanel-ctx'], ['ltab-cuts', 'lpanel-cuts']];
+    ltabs.forEach(([t, p]) => {
+      $(t).onclick = () => {
+        ltabs.forEach(([tt, pp]) => {
+          $(tt).classList.toggle('active', tt === t);
+          $(pp).classList.toggle('active', pp === p);
         });
       };
     });
 
-    // Video playback & transport
+    // Primary video upload/import
+    const dzv = $('dropzone-video');
+    dzv.onclick = () => $('inp-upload-video').click();
+    dzv.ondragover = (e) => { e.preventDefault(); dzv.classList.add('dragover'); };
+    dzv.ondragleave = () => dzv.classList.remove('dragover');
+    dzv.ondrop = (e) => { e.preventDefault(); dzv.classList.remove('dragover'); if (e.dataTransfer.files[0]) uploadPrimaryVideo(e.dataTransfer.files[0]); };
+    $('inp-upload-video').onchange = (e) => { if (e.target.files[0]) uploadPrimaryVideo(e.target.files[0]); e.target.value = ''; };
+    $('import-path-form').onsubmit = (e) => {
+      e.preventDefault();
+      const p = $('inp-import-path').value.trim();
+      const t = $('inp-import-title').value.trim();
+      if (p) importByPath(p, t);
+    };
+
+    // Media Bin uploads & drag-drop
+    const inferKind = (file) => {
+      const n = file.name.toLowerCase();
+      if (/\.(srt|ass|vtt)$/.test(n)) return 'subtitle';
+      if (file.type.startsWith('image/')) return 'image';
+      if (file.type.startsWith('audio/')) return 'audio';
+      return 'broll';
+    };
+    const bdz = $('bin-dropzone');
+    bdz.ondragover = (e) => { e.preventDefault(); bdz.classList.add('dragover'); };
+    bdz.ondragleave = () => bdz.classList.remove('dragover');
+    bdz.ondrop = async (e) => {
+      e.preventDefault();
+      bdz.classList.remove('dragover');
+      for (const f of e.dataTransfer.files) await uploadBinAsset(f, inferKind(f));
+    };
+    $('inp-bin-img').onchange = (e) => { if (e.target.files[0]) uploadBinAsset(e.target.files[0], 'image'); e.target.value = ''; };
+    $('inp-bin-aud').onchange = (e) => { if (e.target.files[0]) uploadBinAsset(e.target.files[0], 'audio'); e.target.value = ''; };
+    $('inp-bin-vid').onchange = (e) => { if (e.target.files[0]) uploadBinAsset(e.target.files[0], inferKind(e.target.files[0])); e.target.value = ''; };
+
+    // Linked Context Projects
+    $('ctx-form').onsubmit = async (e) => {
+      e.preventDefault();
+      if (!state.current) return alert('请先打开一个视频工程');
+      try {
+        const rec = await api(`/api/projects/${encodeURIComponent(state.current.id)}/context-projects`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            path: $('ctx-path').value.trim(),
+            label: $('ctx-label').value.trim() || undefined,
+            note: $('ctx-note').value.trim(),
+          }),
+        });
+        state.current.context_projects.push(rec);
+        state.pinnedCtxIds.add(rec.id);
+        $('ctx-path').value = '';
+        $('ctx-label').value = '';
+        $('ctx-note').value = '';
+        renderContextProjects();
+        renderPinnedStrip();
+        updateInspector();
+      } catch (err) {
+        alert(`挂载失败: ${err.message}`);
+      }
+    };
+
+    // Monitor controls
     const vid = $('video-main');
-    const cmpVid = $('video-compare');
+    const cmp = $('video-compare');
     vid.addEventListener('timeupdate', () => {
-      if (state.loopSelection && vid.currentTime >= state.endSec) {
-        vid.currentTime = state.startSec;
-      }
-      if (state.compareOn && Math.abs(cmpVid.currentTime - vid.currentTime) > 0.12) {
-        cmpVid.currentTime = vid.currentTime;
-      }
+      if (state.loopSelection && vid.currentTime >= state.endSec) vid.currentTime = state.startSec;
+      if (state.compareOn && Math.abs(cmp.currentTime - vid.currentTime) > 0.12) cmp.currentTime = vid.currentTime;
       updateTimelineUI();
     });
-    vid.addEventListener('play', () => {
-      $('btn-play').textContent = '⏸';
-      if (state.compareOn) cmpVid.play().catch(() => {});
-    });
-    vid.addEventListener('pause', () => {
-      $('btn-play').textContent = '▶';
-      if (state.compareOn) cmpVid.pause();
-    });
+    vid.addEventListener('play', () => { $('btn-play').textContent = '⏸'; if (state.compareOn) cmp.play().catch(() => {}); });
+    vid.addEventListener('pause', () => { $('btn-play').textContent = '▶'; if (state.compareOn) cmp.pause(); });
 
     $('btn-play').onclick = () => (vid.paused ? vid.play() : vid.pause());
-    const step = (delta) => {
+    const step = (dt) => {
       vid.pause();
-      vid.currentTime = Math.max(0, Math.min(vid.duration || 0, (vid.currentTime || 0) + delta));
+      vid.currentTime = Math.max(0, Math.min(vid.duration || 0, (vid.currentTime || 0) + dt));
       updateTimelineUI();
     };
-    $('btn-step-back-big').onclick = () => step(-0.5);
-    $('btn-step-fwd-big').onclick = () => step(0.5);
-    $('btn-step-back-frame').onclick = () => {
-      const fps = currentVerObj()?.metadata?.fps || 25;
-      step(-1 / fps);
-    };
-    $('btn-step-fwd-frame').onclick = () => {
-      const fps = currentVerObj()?.metadata?.fps || 25;
-      step(1 / fps);
-    };
+    $('btn-back-big').onclick = () => step(-0.5);
+    $('btn-fwd-big').onclick = () => step(0.5);
+    $('btn-back-f').onclick = () => step(-1 / (currentVerObj()?.metadata?.fps || 25));
+    $('btn-fwd-f').onclick = () => step(1 / (currentVerObj()?.metadata?.fps || 25));
 
     $('btn-set-in').onclick = () => {
       state.startSec = vid.currentTime || 0;
       if (state.endSec < state.startSec) state.endSec = vid.duration || state.startSec;
       updateTimelineUI();
+      schedulePersistTimeline();
     };
     $('btn-set-out').onclick = () => {
       state.endSec = vid.currentTime || 0;
       if (state.startSec > state.endSec) state.startSec = 0;
       updateTimelineUI();
+      schedulePersistTimeline();
     };
-    $('btn-loop-sel').onclick = () => {
+    $('inp-start-sec').onchange = (e) => {
+      const d = vid.duration || currentVerObj()?.metadata?.duration_sec || 0;
+      state.startSec = Math.max(0, Math.min(Number(e.target.value) || 0, state.endSec));
+      if (state.startSec > d) state.startSec = d;
+      vid.currentTime = state.startSec;
+      updateTimelineUI();
+      schedulePersistTimeline();
+    };
+    $('inp-end-sec').onchange = (e) => {
+      const d = vid.duration || currentVerObj()?.metadata?.duration_sec || 0;
+      state.endSec = Math.max(state.startSec, Math.min(Number(e.target.value) || d, d));
+      updateTimelineUI();
+      schedulePersistTimeline();
+    };
+    $('scope-select').onchange = () => schedulePersistTimeline();
+
+    $('btn-loop').onclick = () => {
       state.loopSelection = !state.loopSelection;
-      $('btn-loop-sel').classList.toggle('btn-anchor', state.loopSelection);
-      $('btn-loop-sel').classList.toggle('active', state.loopSelection);
-      if (state.loopSelection) {
-        vid.currentTime = state.startSec;
-        vid.play();
-      }
+      $('btn-loop').classList.toggle('active', state.loopSelection);
+      if (state.loopSelection) { vid.currentTime = state.startSec; vid.play(); }
     };
-    $('btn-add-marker').onclick = () => {
+    $('btn-marker').onclick = () => {
       const t = Number((vid.currentTime || 0).toFixed(3));
-      const label = prompt(`为 ${fmtTime(t)} 添加标记说明：`, `重点 #${state.markers.length + 1}`);
+      const label = prompt(`为 ${fmtTime(t)} 添加时间轴标记：`, `节点 #${state.markers.length + 1}`);
       if (label && label.trim()) {
         state.markers.push({ time_sec: t, label: label.trim() });
         updateTimelineUI();
+        schedulePersistTimeline();
       }
     };
+    $('btn-snap-bin').onclick = () => captureFrameToBin(false);
+    $('btn-snap-pin').onclick = () => captureFrameToBin(true);
+    $('btn-safe-guides').onclick = () => {
+      state.safeGuides = !state.safeGuides;
+      $('btn-safe-guides').classList.toggle('active', state.safeGuides);
+      $('safe-overlay').classList.toggle('hidden', !state.safeGuides);
+    };
 
-    // Timeline scrub & drag handles
-    const track = $('timeline-track');
-    let dragKind = null; // 'scrub' | 'in' | 'out'
-    const timeFromClientX = (clientX) => {
-      const r = track.getBoundingClientRect();
-      const frac = Math.max(0, Math.min(1, (clientX - r.left) / r.width));
-      return frac * (vid.duration || currentVerObj()?.metadata?.duration_sec || 1);
-    };
-    $('handle-in').onpointerdown = (e) => { e.stopPropagation(); dragKind = 'in'; track.setPointerCapture(e.pointerId); };
-    $('handle-out').onpointerdown = (e) => { e.stopPropagation(); dragKind = 'out'; track.setPointerCapture(e.pointerId); };
-    track.onpointerdown = (e) => {
-      dragKind = 'scrub';
-      track.setPointerCapture(e.pointerId);
-      vid.currentTime = timeFromClientX(e.clientX);
-      updateTimelineUI();
-    };
-    track.onpointermove = (e) => {
-      if (!dragKind) return;
-      const t = timeFromClientX(e.clientX);
-      if (dragKind === 'scrub') {
-        vid.currentTime = t;
-      } else if (dragKind === 'in') {
-        state.startSec = Math.min(t, Math.max(0, state.endSec - 0.1));
-        vid.currentTime = state.startSec;
-      } else if (dragKind === 'out') {
-        state.endSec = Math.max(t, state.startSec + 0.1);
-        vid.currentTime = state.endSec;
-      }
-      updateTimelineUI();
-    };
-    track.onpointerup = () => { dragKind = null; };
-
-    // A/B Compare toggle & wipe drag
-    $('btn-compare').onclick = () => {
-      state.compareOn = !state.compareOn;
-      syncCompareSource();
-    };
-    $('compare-select').onchange = (e) => {
-      state.compareVersion = Number(e.target.value);
-      syncCompareSource();
-    };
+    // A/B Compare
+    $('btn-compare').onclick = () => { state.compareOn = !state.compareOn; syncCompare(); };
+    $('compare-select').onchange = (e) => { state.compareVersion = Number(e.target.value); syncCompare(); };
     const cmpDiv = $('compare-divider');
-    let draggingCmp = false;
-    cmpDiv.onpointerdown = (e) => { draggingCmp = true; cmpDiv.setPointerCapture(e.pointerId); e.stopPropagation(); };
+    let dragCmp = false;
+    cmpDiv.onpointerdown = (e) => { dragCmp = true; cmpDiv.setPointerCapture(e.pointerId); e.stopPropagation(); };
     cmpDiv.onpointermove = (e) => {
-      if (!draggingCmp) return;
+      if (!dragCmp) return;
       const r = $('media-frame').getBoundingClientRect();
       state.compareSplit = Math.max(0.05, Math.min(0.95, (e.clientX - r.left) / r.width));
       applyCompareSplit();
     };
-    cmpDiv.onpointerup = () => { draggingCmp = false; };
+    cmpDiv.onpointerup = () => { dragCmp = false; };
 
-    // Spatial NormBox drawing on video canvas
-    const overlay = $('box-overlay');
-    overlay.classList.add('drawing-enabled');
-    let drawingBox = false;
-    let startPt = null;
+    // Spatial NormBox on Monitor
+    const ov = $('box-overlay');
+    let drawing = false, pt0 = null;
     $('btn-box-mode').onclick = () => {
       state.boxMode = !state.boxMode;
       $('btn-box-mode').classList.toggle('active', state.boxMode);
-      $('btn-box-mode').textContent = state.boxMode ? '📐 画面框选：开' : '📐 画面框选：关';
-      overlay.classList.toggle('drawing-enabled', state.boxMode);
+      $('btn-box-mode').textContent = state.boxMode ? '📐 空间框选：开' : '📐 空间框选：关';
+      ov.classList.toggle('drawing', state.boxMode);
     };
-    $('btn-clear-box').onclick = () => {
-      state.normBox = null;
-      updateBoxOverlayUI();
-    };
-    overlay.onpointerdown = (e) => {
+    $('btn-clear-box').onclick = () => { state.normBox = null; updateBoxUI(); schedulePersistTimeline(); };
+    ov.onpointerdown = (e) => {
       if (!state.boxMode) return;
-      const r = overlay.getBoundingClientRect();
-      startPt = {
-        x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)),
-        y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)),
+      const r = ov.getBoundingClientRect();
+      pt0 = { x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)), y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)) };
+      drawing = true;
+      ov.setPointerCapture(e.pointerId);
+    };
+    ov.onpointermove = (e) => {
+      if (!drawing || !pt0) return;
+      const r = ov.getBoundingClientRect();
+      state.normBox = {
+        x0: pt0.x, y0: pt0.y,
+        x1: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)),
+        y1: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)),
       };
-      drawingBox = true;
-      overlay.setPointerCapture(e.pointerId);
+      updateBoxUI();
     };
-    overlay.onpointermove = (e) => {
-      if (!drawingBox || !startPt) return;
-      const r = overlay.getBoundingClientRect();
-      const x1 = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
-      const y1 = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
-      state.normBox = { x0: startPt.x, y0: startPt.y, x1, y1 };
-      updateBoxOverlayUI();
-    };
-    overlay.onpointerup = () => {
-      if (!drawingBox) return;
-      drawingBox = false;
+    ov.onpointerup = () => {
+      if (!drawing) return;
+      drawing = false;
       if (state.normBox && (Math.abs(state.normBox.x1 - state.normBox.x0) < 0.02 || Math.abs(state.normBox.y1 - state.normBox.y0) < 0.02)) {
         state.normBox = null;
-        updateBoxOverlayUI();
       }
+      updateBoxUI();
+      schedulePersistTimeline();
     };
 
-    // Capture current frame as multimodal PNG reference
-    $('btn-snap-frame').onclick = async () => {
-      if (!state.current) return;
-      const t = vid.currentTime || 0;
-      const rec = await apiJson(`/api/projects/${encodeURIComponent(state.current.id)}/capture-frame`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ version: state.activeVersion, time_sec: t }),
-      });
-      state.current.attachments.push(rec);
-      state.selectedAttIds.add(rec.id);
-      renderAttachmentStrip();
-      updateAnchorCard();
+    // Full-Width Timeline Scrub + Handles
+    const lanes = $('tl-lanes');
+    let tlDrag = null;
+    const tFromX = (cx) => {
+      const r = lanes.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (cx - r.left) / r.width));
+      return frac * (vid.duration || currentVerObj()?.metadata?.duration_sec || 1);
+    };
+    $('handle-in').onpointerdown = (e) => { e.stopPropagation(); tlDrag = 'in'; lanes.setPointerCapture(e.pointerId); };
+    $('handle-out').onpointerdown = (e) => { e.stopPropagation(); tlDrag = 'out'; lanes.setPointerCapture(e.pointerId); };
+    lanes.onpointerdown = (e) => {
+      tlDrag = 'scrub';
+      lanes.setPointerCapture(e.pointerId);
+      vid.currentTime = tFromX(e.clientX);
+      updateTimelineUI();
+    };
+    lanes.onpointermove = (e) => {
+      if (!tlDrag) return;
+      const t = tFromX(e.clientX);
+      if (tlDrag === 'scrub') vid.currentTime = t;
+      else if (tlDrag === 'in') { state.startSec = Math.min(t, Math.max(0, state.endSec - 0.1)); vid.currentTime = state.startSec; }
+      else if (tlDrag === 'out') { state.endSec = Math.max(t, state.startSec + 0.1); vid.currentTime = state.endSec; }
+      updateTimelineUI();
+    };
+    lanes.onpointerup = () => {
+      if (tlDrag === 'in' || tlDrag === 'out') schedulePersistTimeline();
+      tlDrag = null;
     };
 
-    // Multimodal file inputs & voice
-    $('inp-att-image').onchange = (e) => { if (e.target.files[0]) uploadAttachment(e.target.files[0], 'image'); e.target.value = ''; };
-    $('inp-att-audio').onchange = (e) => { if (e.target.files[0]) uploadAttachment(e.target.files[0], 'audio'); e.target.value = ''; };
-    $('inp-att-media').onchange = (e) => {
-      const f = e.target.files[0];
-      if (!f) return;
-      const kind = /\.(srt|ass|vtt)$/i.test(f.name) ? 'subtitle' : 'video';
-      uploadAttachment(f, kind);
-      e.target.value = '';
-    };
-    $('btn-voice').onclick = toggleVoiceRecording;
-
-    // Preset chips
-    document.querySelectorAll('.preset-chip').forEach((btn) => {
-      btn.onclick = () => {
-        $('prompt-input').value = btn.dataset.prompt;
-        $('prompt-input').focus();
-      };
-    });
-
-    // L1 Quick deterministic FFmpeg buttons
-    document.querySelectorAll('[data-quick]').forEach((btn) => {
-      btn.onclick = async () => {
-        if (!state.current) return;
-        const op = btn.dataset.quick;
-        const speed = btn.dataset.speed ? Number(btn.dataset.speed) : undefined;
-        setGlobalLight('blue', `L1 FFmpeg 执行中…`);
-        try {
-          const res = await apiJson('/api/quick-op', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              project_id: state.current.id,
-              base_version: state.activeVersion,
-              op,
-              speed,
-              anchor: buildAnchorPayload(),
-            }),
-          });
-          appendFeed('agent', `L1 秒级 FFmpeg · v${res.version.version}`, `已完成：${res.version.label}（耗时 ${(res.version.elapsed_ms / 1000).toFixed(2)}s，0 Token）`);
-          setGlobalLight('green', '就绪');
-        } catch (err) {
-          setGlobalLight('red', 'L1 失败');
-          appendFeed('agent', 'L1 失败', err.message);
-        }
-      };
-    });
-
-    // L2 Agentic Edit Submit
-    $('edit-form').onsubmit = async (e) => {
+    // Director Submit & Voice
+    $('btn-voice').onclick = toggleVoice;
+    $('director-form').onsubmit = async (e) => {
       e.preventDefault();
-      if (!state.current) return alert('请先导入视频');
+      if (!state.current) return alert('请先新建或打开一个视频工程');
       const prompt = $('prompt-input').value.trim();
       if (!prompt) return;
+      const effort = $('effort-select').value;
       const anchor = buildAnchorPayload();
-      appendFeed('user', `v${state.activeVersion} · ${anchor.start_sec.toFixed(2)}s–${anchor.end_sec.toFixed(2)}s`, prompt);
       $('prompt-input').value = '';
       try {
-        await apiJson('/api/agent-edit', {
+        await api(`/api/projects/${encodeURIComponent(state.current.id)}/direct`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            project_id: state.current.id,
             base_version: state.activeVersion,
             prompt,
             anchor,
+            reasoning_effort: effort,
           }),
         });
+        await loadProject(state.current.id, true);
       } catch (err) {
-        appendFeed('agent', '派发失败', err.message);
+        alert(`派发失败: ${err.message}`);
       }
     };
-
     $('prompt-input').addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
-        $('edit-form').requestSubmit();
+        $('director-form').requestSubmit();
       }
     });
 
-    // Keyboard shortcuts when not typing
+    // Global NLE Keyboard Shortcuts
     window.addEventListener('keydown', (e) => {
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
       if (e.code === 'Space') { e.preventDefault(); $('btn-play').click(); }
-      else if (e.key === 'i' || e.key === 'I') { $('btn-set-in').click(); }
-      else if (e.key === 'o' || e.key === 'O') { $('btn-set-out').click(); }
-      else if (e.key === 'm' || e.key === 'M') { $('btn-add-marker').click(); }
+      else if (e.key === 'i' || e.key === 'I') $('btn-set-in').click();
+      else if (e.key === 'o' || e.key === 'O') $('btn-set-out').click();
+      else if (e.key === 'm' || e.key === 'M') $('btn-marker').click();
     });
 
-    $('btn-clear-jobs').onclick = () => apiJson('/api/jobs/clear', { method: 'POST' });
-
+    // Settings
     $('cfg-form').onsubmit = async (e) => {
       e.preventDefault();
       const watchDirs = $('cfg-watch').value.split('\n').map((s) => s.trim()).filter(Boolean);
-      const updated = await apiJson('/api/config', {
+      const updated = await api('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           agent_backend: $('cfg-backend').value,
-          t3_provider: $('cfg-provider').value,
-          t3_model: $('cfg-model').value,
+          model: $('cfg-model').value,
+          reasoning_effort: $('cfg-effort').value,
           prefer_nvenc: $('cfg-nvenc').checked,
           font_path: $('cfg-font').value,
           watch_dirs: watchDirs,
         }),
       });
-      $('badge-engine').textContent = `${updated.agent_backend.toUpperCase()} · ${updated.t3_model}`;
+      $('badge-model').textContent = `${updated.model} · ${updated.reasoning_effort}`;
+      $('effort-select').value = updated.reasoning_effort;
       $('cfg-saved').classList.remove('hidden');
-      setTimeout(() => $('cfg-saved').classList.add('hidden'), 1800);
+      setTimeout(() => $('cfg-saved').classList.add('hidden'), 1500);
     };
+
+    window.addEventListener('resize', () => {
+      const d = $('video-main').duration || currentVerObj()?.metadata?.duration_sec;
+      if (d) drawRuler(d);
+    });
   }
 
   init().catch((err) => console.error('Video Studio init error:', err));

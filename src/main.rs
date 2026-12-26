@@ -2,20 +2,18 @@ mod agent;
 mod config;
 mod media;
 mod project;
-mod quick_ops;
 mod window;
 
-use crate::agent::{AgentEditRequest, JobManager, StudioEvent};
+use crate::agent::{DirectorEditRequest, JobManager, StudioEvent};
 use crate::config::AppConfig;
 use crate::media::{capture_frame_png, detect_nvenc};
-use crate::project::ProjectStore;
-use crate::quick_ops::{QuickOpRequest, run_quick_op};
+use crate::project::{CueMarker, EditAnchor, ProjectStore};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -23,7 +21,6 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{RwLock, broadcast};
 use tokio_stream::StreamExt;
@@ -65,10 +62,28 @@ struct CaptureFrameReq {
 }
 
 #[derive(Deserialize)]
+struct AddContextReq {
+    path: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize)]
+struct TimelineStateReq {
+    #[serde(default)]
+    markers: Vec<CueMarker>,
+    #[serde(default)]
+    last_selection: Option<EditAnchor>,
+}
+
+#[derive(Deserialize)]
 struct ConfigPatch {
     agent_backend: Option<String>,
     t3_provider: Option<String>,
-    t3_model: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
     prefer_nvenc: Option<bool>,
     font_path: Option<String>,
     watch_dirs: Option<Vec<String>>,
@@ -105,7 +120,8 @@ async fn api_health(State(st): State<AppState>) -> Json<serde_json::Value> {
         "nvenc_available": st.nvenc_available,
         "agent_backend": cfg.agent_backend,
         "t3_provider": cfg.t3_provider,
-        "t3_model": cfg.t3_model,
+        "model": cfg.model,
+        "reasoning_effort": cfg.reasoning_effort,
         "font_path": cfg.font_path,
         "workspace_dir": cfg.workspace_dir,
     }))
@@ -121,7 +137,7 @@ async fn api_update_config(
 ) -> Result<Json<AppConfig>, (StatusCode, String)> {
     let mut cfg = st.cfg.write().await;
     if let Some(b) = patch.agent_backend
-        && matches!(b.as_str(), "t3" | "codex" | "agy")
+        && matches!(b.as_str(), "t3" | "codex")
     {
         cfg.agent_backend = b;
     }
@@ -130,10 +146,15 @@ async fn api_update_config(
     {
         cfg.t3_provider = p.trim().to_string();
     }
-    if let Some(m) = patch.t3_model
+    if let Some(m) = patch.model
         && !m.trim().is_empty()
     {
-        cfg.t3_model = m.trim().to_string();
+        cfg.model = m.trim().to_string();
+    }
+    if let Some(e) = patch.reasoning_effort {
+        let valid = AppConfig::validate_effort(&e)
+            .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+        cfg.reasoning_effort = valid;
     }
     if let Some(nv) = patch.prefer_nvenc {
         cfg.prefer_nvenc = nv;
@@ -293,6 +314,41 @@ async fn api_set_active_version(
     Ok(Json(serde_json::json!(proj)))
 }
 
+async fn api_save_timeline_state(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<TimelineStateReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let proj = st
+        .store
+        .save_timeline_state(&id, req.markers, req.last_selection)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!(proj)))
+}
+
+async fn api_add_context_project(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<AddContextReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let rec = st
+        .store
+        .add_context_project(&id, &req.path, req.label, req.note)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(serde_json::json!(rec)))
+}
+
+async fn api_remove_context_project(
+    State(st): State<AppState>,
+    AxumPath((id, ctx_id)): AxumPath<(String, String)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let proj = st
+        .store
+        .remove_context_project(&id, &ctx_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!(proj)))
+}
+
 async fn stream_file_with_range(path: &Path, headers: &HeaderMap, content_type: &str) -> Response {
     let Ok(meta) = tokio::fs::metadata(path).await else {
         return StatusCode::NOT_FOUND.into_response();
@@ -361,7 +417,7 @@ fn parse_byte_range(hdr: &str, total: u64) -> Option<(u64, u64)> {
     if start >= total {
         return None;
     }
-    let max_chunk = 8 * 1024 * 1024u64; // 8MB max per range chunk for snappy scrubbing
+    let max_chunk = 8 * 1024 * 1024u64;
     let end = if e_str.is_empty() {
         (start + max_chunk - 1).min(total - 1)
     } else {
@@ -457,25 +513,25 @@ async fn api_capture_frame(
     let fname = format!("frame_v{}_{:.2}s.png", req.version, req.time_sec);
     let note = req.note.unwrap_or_else(|| {
         format!(
-            "截取自 v{} @ {:.3}s 的当前画面参考帧",
+            "截取自 v{} @ {:.3}s 的画面参考帧",
             req.version, req.time_sec
         )
     });
     let rec = st
         .store
-        .add_attachment(&id, "frame_snapshot", &fname, &bytes, note)
+        .add_asset(&id, "frame", &fname, &bytes, note)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::json!(rec)))
 }
 
-async fn api_upload_attachment(
+async fn api_upload_asset(
     State(st): State<AppState>,
     AxumPath(id): AxumPath<String>,
     mut multipart: Multipart,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let mut kind = String::from("image");
     let mut note = String::new();
-    let mut filename = String::from("attachment.bin");
+    let mut filename = String::from("asset.bin");
     let mut data: Option<Vec<u8>> = None;
 
     while let Some(field) = multipart
@@ -515,28 +571,37 @@ async fn api_upload_attachment(
     };
     let rec = st
         .store
-        .add_attachment(&id, &kind, &filename, &bytes, note)
+        .add_asset(&id, &kind, &filename, &bytes, note)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     Ok(Json(serde_json::json!(rec)))
 }
 
-async fn api_get_attachment(
+async fn api_delete_asset(
     State(st): State<AppState>,
-    AxumPath((id, att_id)): AxumPath<(String, String)>,
+    AxumPath((id, asset_id)): AxumPath<(String, String)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let proj = st
+        .store
+        .delete_asset(&id, &asset_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!(proj)))
+}
+
+async fn api_get_asset(
+    State(st): State<AppState>,
+    AxumPath((id, asset_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
     let Ok(proj) = st.store.load(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(att) = proj.attachments.iter().find(|a| a.id == att_id) else {
+    let Some(att) = proj.assets.iter().find(|a| a.id == asset_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(dir) = st.store.attachments_dir(&id) else {
+    let Ok(dir) = st.store.assets_dir(&id) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let path = dir.join(&att.stored_name);
-    let Ok(bytes) = fs::read(&path) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
     let lower = att.stored_name.to_ascii_lowercase();
     let ctype = if lower.ends_with(".png") {
         "image/png"
@@ -550,80 +615,21 @@ async fn api_get_attachment(
         "audio/wav"
     } else if lower.ends_with(".webm") {
         "audio/webm"
-    } else if lower.ends_with(".mp4") {
-        "video/mp4"
+    } else if lower.ends_with(".mp4") || lower.ends_with(".mov") {
+        return stream_file_with_range(&path, &headers, "video/mp4").await;
     } else {
         "application/octet-stream"
+    };
+    let Ok(bytes) = fs::read(&path) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     ([(header::CONTENT_TYPE, ctype)], bytes).into_response()
 }
 
-async fn api_quick_op(
+async fn api_direct_edit(
     State(st): State<AppState>,
-    Json(req): Json<QuickOpRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let started = Instant::now();
-    let cfg = st.cfg.read().await.clone();
-    let proj = st
-        .store
-        .load(&req.project_id)
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-    let base = proj
-        .versions
-        .iter()
-        .find(|v| v.version == req.base_version)
-        .cloned()
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                "Base version not found".to_string(),
-            )
-        })?;
-
-    let target_ver = st.store.next_version_num(&proj);
-    let input_mp4 = st
-        .store
-        .version_video_path(&req.project_id, req.base_version)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let out_dir = st
-        .store
-        .version_dir(&req.project_id, target_ver)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-
-    let label = run_quick_op(&cfg, &input_mp4, &base.metadata, &out_dir, &req)
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-
-    let ver = st
-        .store
-        .finalize_new_version(
-            &cfg,
-            &req.project_id,
-            target_ver,
-            req.base_version,
-            "quick_ffmpeg",
-            format!("v{target_ver} · {label}"),
-            label,
-            Some(req.anchor),
-            started.elapsed().as_millis() as u64,
-        )
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-
-    let _ = st.events.send(StudioEvent {
-        kind: "version_created".to_string(),
-        payload: serde_json::json!({
-            "project_id": req.project_id,
-            "version": ver,
-        }),
-    });
-
-    Ok(Json(serde_json::json!({ "version": ver })))
-}
-
-async fn api_agent_edit(
-    State(st): State<AppState>,
-    Json(req): Json<AgentEditRequest>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<DirectorEditRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     if req.prompt.trim().is_empty() {
         return Err((
@@ -635,7 +641,7 @@ async fn api_agent_edit(
     let job = st
         .jobs
         .clone()
-        .start_agent_edit(cfg, st.store.clone(), req)
+        .start_director_edit(cfg, st.store.clone(), id, req)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     Ok(Json(serde_json::json!({ "job": job })))
@@ -681,6 +687,15 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/api/projects/{id}", get(api_get_project))
         .route("/api/projects/{id}/active", post(api_set_active_version))
+        .route("/api/projects/{id}/timeline", post(api_save_timeline_state))
+        .route(
+            "/api/projects/{id}/context-projects",
+            post(api_add_context_project),
+        )
+        .route(
+            "/api/projects/{id}/context-projects/{ctx_id}",
+            delete(api_remove_context_project),
+        )
         .route(
             "/api/projects/{id}/versions/{ver}/video",
             get(api_version_video),
@@ -703,15 +718,14 @@ fn build_router(state: AppState) -> Router {
         )
         .route("/api/projects/{id}/capture-frame", post(api_capture_frame))
         .route(
-            "/api/projects/{id}/attachments",
-            post(api_upload_attachment).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
+            "/api/projects/{id}/assets",
+            post(api_upload_asset).layer(DefaultBodyLimit::max(1024 * 1024 * 1024)),
         )
         .route(
-            "/api/projects/{id}/attachments/{att_id}",
-            get(api_get_attachment),
+            "/api/projects/{id}/assets/{asset_id}",
+            get(api_get_asset).delete(api_delete_asset),
         )
-        .route("/api/quick-op", post(api_quick_op))
-        .route("/api/agent-edit", post(api_agent_edit))
+        .route("/api/projects/{id}/direct", post(api_direct_edit))
         .route("/api/jobs", get(api_list_jobs))
         .route("/api/jobs/clear", post(api_clear_jobs))
         .route("/api/events", get(api_events))
@@ -722,7 +736,7 @@ fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "video_studio=info,tower_http=info".into()),
+                .unwrap_or_else(|_| "video_studio=info".into()),
         )
         .init();
 

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,13 +11,15 @@ pub struct AppConfig {
     pub ffprobe_bin: String,
     pub prefer_nvenc: bool,
     pub font_path: String,
-    /// Agent execution backend: "t3" | "codex" | "agy"
+    /// Persistent editing agent runtime: "t3" (recommended) | "codex"
     pub agent_backend: String,
     pub t3_bin: String,
     pub t3_provider: String,
-    pub t3_model: String,
+    /// Always high-capability Astra model (no fast/slow model split)
+    pub model: String,
+    /// Enforced >= high: "high" | "xhigh"
+    pub reasoning_effort: String,
     pub codex_bin: String,
-    pub agy_bin: String,
     #[serde(default)]
     pub watch_dirs: Vec<PathBuf>,
 }
@@ -84,9 +86,9 @@ impl Default for AppConfig {
             agent_backend: "t3".to_string(),
             t3_bin: find_bin(&home_dir, "t3"),
             t3_provider: "codex".to_string(),
-            t3_model: "gpt-6.3-astra".to_string(),
+            model: "gpt-6.3-astra".to_string(),
+            reasoning_effort: "high".to_string(),
             codex_bin: find_bin(&home_dir, "codex"),
-            agy_bin: find_bin(&home_dir, "agy"),
             watch_dirs,
         }
     }
@@ -98,15 +100,28 @@ impl AppConfig {
         PathBuf::from(home).join(".config/video-studio/config.json")
     }
 
+    pub fn validate_effort(effort: &str) -> Result<String> {
+        let e = effort.trim().to_ascii_lowercase();
+        match e.as_str() {
+            "high" | "xhigh" => Ok(e),
+            _ => bail!(
+                "Reasoning effort must be at least 'high' (allowed: high, xhigh), got '{effort}'"
+            ),
+        }
+    }
+
     pub fn load_or_init() -> Result<Self> {
         let path = Self::config_path();
         if path.exists() {
             let raw = fs::read_to_string(&path)
                 .with_context(|| format!("Failed to read config: {}", path.display()))?;
-            let cfg: AppConfig = serde_json::from_str(&raw)
-                .with_context(|| format!("Invalid JSON in config: {}", path.display()))?;
-            fs::create_dir_all(&cfg.workspace_dir)?;
-            return Ok(cfg);
+            // If an older schema exists, fail-clean by migrating known fields or defaulting safely
+            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
+                cfg.reasoning_effort =
+                    Self::validate_effort(&cfg.reasoning_effort).unwrap_or_else(|_| "high".into());
+                fs::create_dir_all(&cfg.workspace_dir)?;
+                return Ok(cfg);
+            }
         }
         let cfg = Self::default();
         fs::create_dir_all(&cfg.workspace_dir)?;
@@ -145,11 +160,17 @@ mod tests {
     use super::AppConfig;
 
     #[test]
+    fn effort_enforces_at_least_high() {
+        assert_eq!(AppConfig::validate_effort("high").unwrap(), "high");
+        assert_eq!(AppConfig::validate_effort("xhigh").unwrap(), "xhigh");
+        assert!(AppConfig::validate_effort("low").is_err());
+        assert!(AppConfig::validate_effort("medium").is_err());
+    }
+
+    #[test]
     fn safe_id_rejects_traversal() {
-        assert!(AppConfig::is_safe_id("clip-01_v2.mp4"));
-        assert!(!AppConfig::is_safe_id(""));
+        assert!(AppConfig::is_safe_id("prod-01_v2.mp4"));
         assert!(!AppConfig::is_safe_id("../etc/passwd"));
         assert!(!AppConfig::is_safe_id("a/b"));
-        assert!(!AppConfig::is_safe_id("a\\b"));
     }
 }

@@ -170,6 +170,8 @@ pub struct ProductionProject {
     pub last_selection: Option<EditAnchor>,
     #[serde(default)]
     pub messages: Vec<DirectorMessage>,
+    #[serde(default)]
+    pub p0: crate::p0_ops::P0State,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -709,6 +711,7 @@ impl ProjectStore {
                 pinned_context_ids: Vec::new(),
             }),
             messages: Vec::new(),
+            p0: crate::p0_ops::P0State::default(),
             created_at: now.clone(),
             updated_at: now,
         };

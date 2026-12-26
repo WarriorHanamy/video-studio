@@ -22,6 +22,14 @@ pub struct AppConfig {
     pub codex_bin: String,
     #[serde(default)]
     pub watch_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub asr_python: String,
+    #[serde(default = "default_whisper_model")]
+    pub whisper_model: String,
+}
+
+fn default_whisper_model() -> String {
+    "small".to_string()
 }
 
 fn find_bin(home: &Path, name: &str) -> String {
@@ -82,6 +90,8 @@ impl Default for AppConfig {
             reasoning_effort: "high".to_string(),
             codex_bin: find_bin(&home_dir, "codex"),
             watch_dirs,
+            asr_python: String::new(),
+            whisper_model: default_whisper_model(),
         }
     }
 }

@@ -404,9 +404,42 @@ html, body {
 .composer-input-row { display: flex; gap: 6px; align-items: flex-end; }
 .render-btn { height: 46px; padding: 0 14px; }
 
+/* P0 NLE Workbench */
+.p0-scroll { gap: 8px; }
+.p0-card {
+  padding: 8px; border-radius: 7px; border: 1px solid var(--border); background: var(--bg-elev);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.p0-card-head { font-weight: 700; font-size: 11.5px; color: var(--accent-hi); display: flex; align-items: center; justify-content: space-between; }
+.p0-chk { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--fg); cursor: pointer; white-space: nowrap; }
+.p0-silence-bar {
+  padding: 5px 7px; border-radius: 5px; font-size: 11.5px;
+  background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35);
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+}
+.p0-transcript-list {
+  max-height: 170px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
+}
+.p0-seg {
+  padding: 5px 6px; border-radius: 5px; background: var(--bg-cinema); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 3px; cursor: pointer;
+}
+.p0-seg:hover { border-color: var(--border-hi); }
+.p0-seg.deleted { opacity: 0.45; border-color: rgba(239,68,68,0.45); }
+.p0-seg.deleted .p0-seg-txt { text-decoration: line-through; color: #fca5a5; }
+.p0-seg-top { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); }
+.p0-seg-txt { font-size: 12px; color: var(--fg); line-height: 1.35; }
+.p0-seg-sub { font-size: 11px; color: #7dd3fc; line-height: 1.3; }
+.p0-fx-list { display: flex; flex-direction: column; gap: 4px; }
+.p0-fx-pill {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 4px 6px; border-radius: 5px; font-size: 11.5px;
+  background: rgba(6, 182, 212, 0.1); border: 1px solid rgba(6, 182, 212, 0.32);
+}
+
 /* FULL-WIDTH BOTTOM MULTI-TRACK NLE TIMELINE */
 .nle-timeline {
-  height: 158px;
+  height: 184px;
   flex-shrink: 0;
   display: grid;
   grid-template-columns: 92px 1fr;
@@ -422,8 +455,9 @@ html, body {
   font-size: 12px; font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--border);
 }
 .tl-hdr-ruler { height: 24px; font-family: monospace; color: var(--accent-hi); }
-.tl-hdr-v1 { height: 64px; }
-.tl-hdr-a1 { height: 36px; }
+.tl-hdr-v1 { height: 60px; }
+.tl-hdr-t1 { height: 28px; color: #fcd34d; }
+.tl-hdr-a1 { height: 38px; }
 .tl-hdr-fx { height: 34px; border-bottom: none; }
 
 .tl-lanes {
@@ -434,9 +468,27 @@ html, body {
 }
 .tl-ruler { width: 100%; height: 24px; border-bottom: 1px solid var(--border); display: block; }
 .tl-lane { position: relative; border-bottom: 1px solid var(--border); overflow: hidden; }
-.tl-lane-v1 { height: 64px; }
-.tl-lane-a1 { height: 36px; background: #0a0e17; }
+.tl-lane-v1 { height: 60px; }
+.tl-lane-t1 { height: 28px; background: #10121a; }
+.tl-lane-a1 { height: 38px; background: #0a0e17; }
 .tl-lane-fx { height: 34px; border-bottom: none; background: #0c0d14; }
+
+.t1-block {
+  position: absolute; top: 3px; height: 22px; border-radius: 4px;
+  background: rgba(245, 158, 11, 0.22); border: 1px solid rgba(245, 158, 11, 0.65);
+  color: #fef3c7; font-size: 11px; padding: 2px 5px;
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis; cursor: pointer;
+}
+.t1-block.deleted {
+  background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.5);
+  color: #fca5a5; text-decoration: line-through;
+}
+.silence-layer { position: absolute; inset: 0; pointer-events: none; }
+.silence-band {
+  position: absolute; top: 0; bottom: 0;
+  background: repeating-linear-gradient(45deg, rgba(239,68,68,0.22), rgba(239,68,68,0.22) 4px, rgba(239,68,68,0.06) 4px, rgba(239,68,68,0.06) 8px);
+  border-left: 1px solid rgba(239,68,68,0.6); border-right: 1px solid rgba(239,68,68,0.6);
+}
 
 .filmstrip-img { width: 100%; height: 100%; object-fit: cover; opacity: 0.85; pointer-events: none; display: block; }
 .waveform-canvas { width: 100%; height: 100%; display: block; pointer-events: none; }

@@ -1,6 +1,7 @@
 mod agent;
 mod config;
 mod media;
+mod p0_ops;
 mod project;
 mod watcher;
 mod window;
@@ -92,6 +93,56 @@ struct WriteCodeFileReq {
 
 #[derive(Deserialize)]
 struct RenderCodeReq {
+    #[serde(default)]
+    label: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DetectSilenceReq {
+    #[serde(default = "default_noise_db")]
+    noise_db: f64,
+    #[serde(default = "default_min_dur")]
+    min_dur: f64,
+}
+fn default_noise_db() -> f64 {
+    -35.0
+}
+fn default_min_dur() -> f64 {
+    0.55
+}
+
+#[derive(Deserialize)]
+struct TranscribeReq {
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ImportSrtReq {
+    #[serde(default)]
+    srt_text: Option<String>,
+    #[serde(default)]
+    asset_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TranslateBilingualReq {
+    #[serde(default = "default_target_lang")]
+    target_lang: String,
+}
+fn default_target_lang() -> String {
+    "English".to_string()
+}
+
+#[derive(Deserialize)]
+struct UpdateP0StateReq {
+    p0: crate::p0_ops::P0State,
+    #[serde(default)]
+    compile: bool,
+    #[serde(default)]
+    base_version: Option<u32>,
     #[serde(default)]
     label: Option<String>,
 }
@@ -826,6 +877,191 @@ async fn api_direct_edit(
     Ok(Json(serde_json::json!({ "job": job })))
 }
 
+// ---- P0 Jianying-Grade Agentic NLE Routes ----
+
+async fn api_p0_detect_silence(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<DetectSilenceReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = st.cfg.read().await.clone();
+    let v0 = st
+        .store
+        .source_mp4_path(&id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let silences = crate::p0_ops::detect_silences(&cfg.ffmpeg_bin, &v0, req.noise_db, req.min_dur)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let mut proj = st
+        .store
+        .load(&id)
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    proj.p0.silences = silences;
+    proj.updated_at = chrono::Utc::now().to_rfc3339();
+    st.store
+        .save(&proj)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!(proj)))
+}
+
+async fn api_p0_transcribe(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<TranscribeReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = st.cfg.read().await.clone();
+    let v0 = st
+        .store
+        .source_mp4_path(&id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let segs = crate::p0_ops::transcribe_local_whisper(
+        &cfg,
+        &v0,
+        req.language.as_deref(),
+        req.model.as_deref(),
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let mut proj = st
+        .store
+        .load(&id)
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    proj.p0.transcript = segs;
+    proj.updated_at = chrono::Utc::now().to_rfc3339();
+    st.store
+        .save(&proj)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!(proj)))
+}
+
+async fn api_p0_import_srt(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ImportSrtReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut proj = st
+        .store
+        .load(&id)
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let raw = if let Some(txt) = req.srt_text.filter(|s| !s.trim().is_empty()) {
+        txt
+    } else if let Some(aid) = req.asset_id {
+        let att = proj.assets.iter().find(|a| a.id == aid).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "Subtitle asset not found".to_string(),
+            )
+        })?;
+        let p = st
+            .store
+            .assets_dir(&id)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+            .join(&att.stored_name);
+        fs::read_to_string(&p).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    } else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Provide srt_text or asset_id".to_string(),
+        ));
+    };
+    let segs = crate::p0_ops::parse_srt_to_transcript(&raw);
+    if segs.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "No valid SRT/VTT cue blocks found".to_string(),
+        ));
+    }
+    proj.p0.transcript = segs;
+    proj.updated_at = chrono::Utc::now().to_rfc3339();
+    st.store
+        .save(&proj)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!(proj)))
+}
+
+async fn api_p0_translate_bilingual(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<TranslateBilingualReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = st.cfg.read().await.clone();
+    let job = st
+        .jobs
+        .clone()
+        .start_bilingual_translate(cfg, st.store.clone(), id, req.target_lang)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(serde_json::json!({ "job": job })))
+}
+
+async fn api_p0_update_state(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateP0StateReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = st.cfg.read().await.clone();
+    let plock = st.jobs.lock_for_project(&id).await;
+    let _guard = plock.lock().await;
+
+    let mut proj = st
+        .store
+        .load(&id)
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    proj.p0 = req.p0;
+    proj.updated_at = chrono::Utc::now().to_rfc3339();
+    st.store
+        .save(&proj)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if !req.compile {
+        return Ok(Json(serde_json::json!({ "project": proj })));
+    }
+
+    let base_ver = req.base_version.unwrap_or(proj.active_version);
+    let label = req
+        .label
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "P0 单次 NVENC 实时编译".to_string());
+
+    let _ = st.events.send(StudioEvent {
+        kind: "live_render_status".to_string(),
+        payload: serde_json::json!({
+            "project_id": id,
+            "phase": "compiling",
+            "detail": format!("正在单次 NVENC 编译：{label}…"),
+        }),
+    });
+
+    let ver = crate::p0_ops::compile_p0_production(&cfg, &st.store, &id, base_ver, label)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+
+    let updated = st
+        .store
+        .load(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let _ = st.events.send(StudioEvent {
+        kind: "live_render_status".to_string(),
+        payload: serde_json::json!({
+            "project_id": id,
+            "phase": "done",
+            "detail": format!("✓ v{} 实时编译完成 ({}ms)", ver.version, ver.elapsed_ms),
+        }),
+    });
+    let _ = st.events.send(StudioEvent {
+        kind: "version_created".to_string(),
+        payload: serde_json::json!({
+            "project_id": id,
+            "version": ver,
+        }),
+    });
+    Ok(Json(serde_json::json!({
+        "project": updated,
+        "version": ver,
+    })))
+}
+
 async fn api_list_jobs(State(st): State<AppState>) -> Json<serde_json::Value> {
     let jobs = st.jobs.list().await;
     Json(serde_json::json!({ "jobs": jobs }))
@@ -922,6 +1158,18 @@ fn build_router(state: AppState) -> Router {
             get(api_get_asset).delete(api_delete_asset),
         )
         .route("/api/projects/{id}/direct", post(api_direct_edit))
+        // P0 NLE routes (transcript, silence cut, bilingual ASS, audio ducking/loudnorm, zoom/speed ramp)
+        .route(
+            "/api/projects/{id}/p0/detect-silence",
+            post(api_p0_detect_silence),
+        )
+        .route("/api/projects/{id}/p0/transcribe", post(api_p0_transcribe))
+        .route("/api/projects/{id}/p0/import-srt", post(api_p0_import_srt))
+        .route(
+            "/api/projects/{id}/p0/translate-bilingual",
+            post(api_p0_translate_bilingual),
+        )
+        .route("/api/projects/{id}/p0/state", post(api_p0_update_state))
         .route("/api/jobs", get(api_list_jobs))
         .route("/api/jobs/clear", post(api_clear_jobs))
         .route("/api/events", get(api_events))

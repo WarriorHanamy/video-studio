@@ -39,14 +39,93 @@
         <!-- LEFT DOCK: PERSISTENT MEDIA BIN + LINKED PROJECTS + VERSIONS -->
         <aside class="nle-left-dock">
           <div class="dock-tabs">
-            <button id="ltab-bin" class="dock-tab active" type="button">素材库 <span id="cnt-bin" class="cnt">0</span></button>
+            <button id="ltab-p0" class="dock-tab active" type="button">✂ 剪辑台</button>
+            <button id="ltab-bin" class="dock-tab" type="button">素材 <span id="cnt-bin" class="cnt">0</span></button>
             <button id="ltab-ctx" class="dock-tab" type="button">工程 <span id="cnt-ctx" class="cnt">0</span></button>
             <button id="ltab-code" class="dock-tab" type="button">&lt;/&gt; Code</button>
             <button id="ltab-cuts" class="dock-tab" type="button">版本 <span id="cnt-cuts" class="cnt">0</span></button>
           </div>
 
+          <!-- LEFT PANEL 0: P0 JIANYING-GRADE AGENTIC NLE WORKBENCH -->
+          <div id="lpanel-p0" class="dock-panel active">
+            <div class="dock-scroll p0-scroll">
+              <!-- P0-1 & P0-2: Transcript + Silence Jump-Cut + Bilingual ASS -->
+              <div class="p0-card">
+                <div class="p0-card-head">
+                  <span>📝 文本剪辑 · 删气口 · T1 双语字幕</span>
+                </div>
+                <div class="row-gap">
+                  <button id="btn-p0-transcribe" class="nle-btn nle-btn-xs nle-btn-accent" type="button" title="本地 GPU faster-whisper 词级识别">🎙 Whisper</button>
+                  <button id="btn-p0-silence" class="nle-btn nle-btn-xs" type="button" title="自动检测静音气口区间">✂ 测气口</button>
+                  <button id="btn-p0-bilingual" class="nle-btn nle-btn-xs" type="button" title="Astra (High) 一键双语翻译并烧录">🌐 双语</button>
+                  <label class="nle-btn nle-btn-xs" title="导入本地 .srt / .vtt 字幕">📄 SRT<input id="inp-p0-srt" type="file" accept=".srt,.vtt" hidden /></label>
+                </div>
+                <div id="p0-silence-bar" class="p0-silence-bar hidden"></div>
+                <div class="row-gap">
+                  <select id="p0-sub-preset" class="nle-select nle-select-xs flex-1" title="ASS 字幕样式预设">
+                    <option value="cinema_bilingual">纪录片双语描边</option>
+                    <option value="karaoke_pop">剪映卡拉 OK 逐词高亮</option>
+                    <option value="editorial_box">磨砂胶囊底条</option>
+                    <option value="minimal_clean">极简白字阴影</option>
+                  </select>
+                  <label class="p0-chk"><input id="p0-sub-enabled" type="checkbox" checked />烧录</label>
+                  <label class="p0-chk"><input id="p0-sub-bilingual" type="checkbox" checked />双语</label>
+                </div>
+                <div id="p0-transcript-list" class="p0-transcript-list">
+                  <div class="muted">点击「🎙 Whisper」本地 GPU 识别或导入 SRT；点击句子可跳转，点 ✂ 删句即自动裁剪视频。</div>
+                </div>
+              </div>
+
+              <!-- P0-3: Audio Loudnorm (-14 LUFS) + Vocal Auto-Ducking -->
+              <div class="p0-card">
+                <div class="p0-card-head">
+                  <span>🎚 音频响度 · 人声闪避 (Auto-Ducking)</span>
+                </div>
+                <select id="p0-bgm-select" class="nle-select nle-select-xs">
+                  <option value="">（无背景音乐 — 先在「素材」拖入音频）</option>
+                </select>
+                <div class="row-gap">
+                  <span class="muted">BGM 音量</span>
+                  <input id="p0-bgm-vol" type="range" min="0.05" max="1.0" step="0.05" value="0.30" class="flex-1" />
+                  <span id="p0-bgm-vol-val" class="mono muted">30%</span>
+                </div>
+                <div class="row-gap">
+                  <label class="p0-chk"><input id="p0-auto-duck" type="checkbox" checked />人声自动闪避 BGM</label>
+                  <label class="p0-chk"><input id="p0-loudnorm" type="checkbox" />-14 LUFS 标准化</label>
+                </div>
+              </div>
+
+              <!-- P0-4: Eased Zoom/Pan to NormBox + Speed Ramp -->
+              <div class="p0-card">
+                <div class="p0-card-head">
+                  <span>🎥 平滑推镜 · 曲线变速 (锚定当前选段)</span>
+                </div>
+                <div class="row-gap">
+                  <select id="p0-zoom-scale" class="nle-select nle-select-xs">
+                    <option value="1.5">推镜 1.5×</option>
+                    <option value="1.8" selected>推镜 1.8×</option>
+                    <option value="2.2">特写 2.2×</option>
+                  </select>
+                  <button id="btn-p0-add-zoom" class="nle-btn nle-btn-xs flex-1" type="button">+ 框选平滑推镜</button>
+                </div>
+                <div class="row-gap">
+                  <select id="p0-ramp-preset" class="nle-select nle-select-xs">
+                    <option value="bullet_time:0.45">子弹时间 1×→0.45×→1×</option>
+                    <option value="constant:0.5">电影慢放 0.5×</option>
+                    <option value="constant:2.0">极速快进 2.0×</option>
+                  </select>
+                  <button id="btn-p0-add-ramp" class="nle-btn nle-btn-xs flex-1" type="button">+ 选段变速</button>
+                </div>
+                <div id="p0-fx-list" class="p0-fx-list"></div>
+              </div>
+            </div>
+            <div class="code-truth-actions">
+              <button id="btn-p0-compile" class="nle-btn nle-btn-accent flex-1" type="button" style="justify-content:center">⚡ 0-Token 单次编译应用 (NVENC)</button>
+            </div>
+          </div>
+
           <!-- LEFT PANEL 1: PERSISTENT MEDIA BIN -->
-          <div id="lpanel-bin" class="dock-panel active">
+          <div id="lpanel-bin" class="dock-panel">
             <div id="bin-dropzone" class="bin-dropzone">
               <div class="bin-drop-label">拖入图片 / 音频 / B-Roll / SRT 字幕</div>
               <div class="bin-upload-row">
@@ -232,6 +311,7 @@
         <div class="tl-headers">
           <div class="tl-hdr tl-hdr-ruler">TIME</div>
           <div class="tl-hdr tl-hdr-v1">V1 · 视频</div>
+          <div class="tl-hdr tl-hdr-t1">T1 · 字幕</div>
           <div class="tl-hdr tl-hdr-a1">A1 · 波形</div>
           <div class="tl-hdr tl-hdr-fx">FX · 剪辑史</div>
         </div>
@@ -240,8 +320,10 @@
           <div class="tl-lane tl-lane-v1">
             <img id="filmstrip-img" class="filmstrip-img" alt="" draggable="false" />
           </div>
+          <div id="t1-lane" class="tl-lane tl-lane-t1"></div>
           <div class="tl-lane tl-lane-a1">
             <canvas id="waveform-canvas" class="waveform-canvas"></canvas>
+            <div id="silence-layer" class="silence-layer"></div>
           </div>
           <div id="fx-lane" class="tl-lane tl-lane-fx"></div>
 

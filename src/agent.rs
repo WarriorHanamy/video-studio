@@ -651,6 +651,193 @@ impl JobManager {
         Ok(rec)
     }
 
+    /// Translates `proj.p0.transcript` into crisp bilingual subtitles (`secondary_text`) via Astra (high)
+    /// and immediately compiles the updated subtitles in one NVENC pass.
+    pub async fn start_bilingual_translate(
+        self: Arc<Self>,
+        cfg: AppConfig,
+        store: Arc<ProjectStore>,
+        project_id: String,
+        target_lang: String,
+    ) -> Result<JobRecord> {
+        let proj = store.load(&project_id)?;
+        if proj.p0.transcript.is_empty() {
+            bail!("Transcript is empty; run Whisper ASR or import SRT before translating.");
+        }
+        let effort = AppConfig::validate_effort(&cfg.reasoning_effort)?;
+        let id = {
+            let mut s = self.seq.write().await;
+            let cur = *s;
+            *s += 1;
+            format!("SUB-{cur}")
+        };
+
+        let rec = JobRecord {
+            id: id.clone(),
+            kind: "bilingual_sub".to_string(),
+            project_id: project_id.clone(),
+            base_version: proj.active_version,
+            target_version: Some(store.next_version_num(&proj)),
+            backend: cfg.agent_backend.clone(),
+            model: cfg.model.clone(),
+            reasoning_effort: effort.clone(),
+            prompt: format!("双语字幕翻译 ({target_lang})"),
+            anchor_summary: format!("T1 字幕轨 → {} 条双语字幕", proj.p0.transcript.len()),
+            status: "running".to_string(),
+            light: "amber".to_string(),
+            current_step: format!(
+                "交由 Astra ({effort}) 翻译 {} 条字幕为双语",
+                proj.p0.transcript.len()
+            ),
+            steps: vec![JobStep {
+                ts: Utc::now().format("%H:%M:%S").to_string(),
+                light: "blue".to_string(),
+                label: "已受理双语字幕翻译任务".to_string(),
+                detail: format!("目标第二语言：{target_lang}"),
+            }],
+            reply: String::new(),
+            error: String::new(),
+            git_commit: String::new(),
+            created_at: Utc::now().to_rfc3339(),
+            elapsed_ms: 0,
+        };
+        {
+            let mut jobs = self.jobs.write().await;
+            jobs.insert(0, rec.clone());
+        }
+        let _ = self.events.send(StudioEvent {
+            kind: "job_update".to_string(),
+            payload: serde_json::to_value(&rec).unwrap_or_default(),
+        });
+
+        let this = self.clone();
+        tokio::spawn(async move {
+            let plock = this.lock_for_project(&project_id).await;
+            let _guard = plock.lock().await;
+            this.mark_busy(&project_id, true).await;
+            let started = Instant::now();
+            let res: Result<(String, VersionRecord)> = async {
+                let mut cur_proj = store.load(&project_id)?;
+                let code_dir = store.code_dir(&project_id)?;
+                fs::create_dir_all(&code_dir)?;
+                let in_json = code_dir.join("bilingual_in.json");
+                let out_json = code_dir.join("bilingual_out.json");
+                let pairs: Vec<serde_json::Value> = cur_proj
+                    .p0
+                    .transcript
+                    .iter()
+                    .map(|s| serde_json::json!({ "id": s.id, "text": s.text }))
+                    .collect();
+                fs::write(&in_json, serde_json::to_string_pretty(&pairs)?)?;
+
+                let prompt = format!(
+                    "请将 `{}` 中的视频字幕逐条翻译为地道简洁的 `{target_lang}`（适合双语视频字幕排版，单行简练自然，保留专业术语准确度），并将结果以 JSON 数组写入 `{}`，格式严格为 `[{{\"id\": \"seg_001\", \"secondary_text\": \"...\"}}]`，覆盖全部 {} 条记录。",
+                    in_json.display(),
+                    out_json.display(),
+                    pairs.len()
+                );
+
+                let reply = this
+                    .dispatch_to_agent(
+                        &id,
+                        &cfg,
+                        &store,
+                        &cur_proj,
+                        &effort,
+                        &code_dir,
+                        &prompt,
+                        "双语字幕翻译",
+                    )
+                    .await?;
+
+                let raw = fs::read_to_string(&out_json)
+                    .with_context(|| format!("Astra did not produce {}", out_json.display()))?;
+                let translated: Vec<serde_json::Value> = serde_json::from_str(&raw)
+                    .context("Invalid bilingual_out.json produced by Astra")?;
+                let mut map = HashMap::new();
+                for item in translated {
+                    if let (Some(sid), Some(sec)) = (
+                        item.get("id").and_then(|v| v.as_str()),
+                        item.get("secondary_text").and_then(|v| v.as_str()),
+                    ) {
+                        map.insert(sid.to_string(), sec.trim().to_string());
+                    }
+                }
+                for seg in &mut cur_proj.p0.transcript {
+                    if let Some(sec) = map.get(&seg.id) {
+                        seg.secondary_text = sec.clone();
+                    }
+                }
+                cur_proj.p0.subtitle_style.enabled = true;
+                cur_proj.p0.subtitle_style.show_secondary = true;
+                store.save(&cur_proj)?;
+                let _ = fs::remove_file(&in_json);
+                let _ = fs::remove_file(&out_json);
+
+                this.push_step(&id, "blue", "正在单次 NVENC 烧录双语 ASS 字幕", "")
+                    .await;
+                let ver = crate::p0_ops::compile_p0_production(
+                    &cfg,
+                    &store,
+                    &project_id,
+                    cur_proj.active_version,
+                    format!("双语字幕 ({target_lang})"),
+                )
+                .await?;
+                Ok((reply, ver))
+            }
+            .await;
+            this.mark_busy(&project_id, false).await;
+            let elapsed = started.elapsed().as_millis() as u64;
+
+            match res {
+                Ok((reply, ver)) => {
+                    let mut jobs = this.jobs.write().await;
+                    if let Some(j) = jobs.iter_mut().find(|x| x.id == id) {
+                        j.status = "done".to_string();
+                        j.light = "green".to_string();
+                        j.current_step = format!("v{} 双语字幕已烧录上线", ver.version);
+                        j.reply = reply;
+                        j.git_commit = ver.git_commit.clone();
+                        j.elapsed_ms = elapsed;
+                        let snap = j.clone();
+                        drop(jobs);
+                        let _ = this.events.send(StudioEvent {
+                            kind: "job_update".to_string(),
+                            payload: serde_json::to_value(snap).unwrap_or_default(),
+                        });
+                    }
+                    let _ = this.events.send(StudioEvent {
+                        kind: "version_created".to_string(),
+                        payload: serde_json::json!({
+                            "project_id": project_id,
+                            "version": ver,
+                        }),
+                    });
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    let mut jobs = this.jobs.write().await;
+                    if let Some(j) = jobs.iter_mut().find(|x| x.id == id) {
+                        j.status = "error".to_string();
+                        j.light = "red".to_string();
+                        j.current_step = "双语翻译失败".to_string();
+                        j.error = msg;
+                        j.elapsed_ms = elapsed;
+                        let snap = j.clone();
+                        drop(jobs);
+                        let _ = this.events.send(StudioEvent {
+                            kind: "job_update".to_string(),
+                            payload: serde_json::to_value(snap).unwrap_or_default(),
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(rec)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_director_edit(
         self: &Arc<Self>,

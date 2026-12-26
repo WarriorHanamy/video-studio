@@ -43,10 +43,15 @@
   - **Linked Context Projects (`context_projects[]`)**: mount any local Git repo, experiment folder, monograph, or Obsidian vault (automatically registered via `t3 project add --track` or `codex --add-dir`) so Astra pulls accurate metrics, formulas, terminology, and supplemental visuals directly into the video
   - **Persistent Timeline State & Director Thread**: In/Out range, spatial `NormBox`, cue markers, and full per-MP4 conversation history survive restarts
 - **Application-Native 3-Column + Full-Width Multi-Track NLE Layout**:
-  - **Left Dock**: Persistent Media Bin · Linked Context Projects · Non-Destructive Cuts/Versions
+  - **Left Dock**: **`✂ 剪辑台` (P0 Pro NLE Workbench)** · Persistent Media Bin · Linked Context Projects · Syntax-Highlighted `</> Code` Truth Viewer · Non-Destructive Cuts/Versions
   - **Center Cinema Monitor**: 16:9 darkroom monitor · A/B Wipe Split Compare · Spatial `NormBox` pixel coordinate picker · 16:9 Safe-Area Guides · Frame-accurate transport (`±1f`, `±0.5s`, `I/O/M`)
-  - **Right Director Dock**: Millisecond Selection Inspector · Persistent Astra (`high`/`xhigh`) Thread · Multimodal Composer (Voice Recording + Web Speech, Frame Capture, `@asset`/`@project` mentions)
-  - **Bottom Full-Width Multi-Track Timeline**: Timecode Ruler · **V1** Filmstrip · **A1** Audio Waveform · **FX** Clickable Edit History Blocks
+  - **Right Director Dock**: Millisecond Selection Inspector · Persistent Astra (`high`/`xhigh`) Thread with Rendered Markdown & Live Progress Streaming · Multimodal Composer (Voice Recording + Web Speech, Frame Capture, `@asset`/`@project` mentions)
+  - **Bottom Full-Width Multi-Track Timeline**: Timecode Ruler · **V1** Filmstrip · **T1** Interactive Subtitle Track · **A1** Audio Waveform + Silence Bands · **FX** Clickable Edit History Blocks
+- **Built-In P0 Pro NLE Workbench (0-Token Single-Pass NVENC + Code-as-Truth `code/p0_spec.json`)**:
+  - **Transcript-Based Editing & Silence Jump-Cut**: Local GPU `faster-whisper` word-level ASR (or `.srt`/`.vtt` import) + FFmpeg `silencedetect`; click any sentence to seek or strike-through to cut dead air & filler words cleanly.
+  - **Bilingual & Karaoke `T1` Subtitles (`libass`)**: Dedicated `T1` subtitle track with 4 presets (`cinema_bilingual`, word-level `\kf` `karaoke_pop`, `editorial_box`, `minimal_clean`), one-click Astra bilingual translation, and automatic timestamp remapping across cuts & speed ramps.
+  - **Broadcast Audio Mixing (`-14 LUFS` + Vocal Auto-Ducking)**: Pick any BGM from the persistent Media Bin with real FFmpeg `sidechaincompress` vocal auto-ducking and EBU R128 `loudnorm`.
+  - **Eased Smoothstep Zoom/Pan & Speed Ramp**: Anchor `1.5×–2.2×` zero-jitter supersampled eased push-in/pull-out directly to your drawn `NormBox` + `[In, Out]`, and add constant (`0.5×`/`2.0×`) or 5-stage smooth `bullet_time` speed ramps with pitch-preserved `atempo` audio.
 
 ## Quick Start
 
@@ -82,8 +87,10 @@ Stored at `~/.config/video-studio/config.json` (`0600` permissions) and editable
 src/
 ├── main.rs      # Axum server, HTTP 206 Byte-Range streaming, live-preview endpoint, SSE
 ├── config.rs    # Persistent config (in-memory env overrides) + reasoning_effort >= high floor
-├── media.rs     # ffprobe metadata, live NVENC probe, filmstrip, waveform, box-crop capture
-├── project.rs   # Persistent ProductionProject (MP4 + Code-as-Truth Git + Media Bin + Thread)
+├── media.rs       # ffprobe metadata, live NVENC probe, filmstrip, waveform, box-crop capture
+├── p0_ops.rs      # P0 NLE engine: GPU faster-whisper ASR, silencedetect, SRT, single-pass compile
+├── p0_compiler.py # Embedded single-pass NVENC compiler (cuts, karaoke ASS, zoompan, ducking, loudnorm)
+├── project.rs     # Persistent ProductionProject (MP4 + Code-as-Truth Git + Media Bin + Thread)
 ├── agent.rs     # Unified Astra (high/xhigh) prompt builder, live T3 progress poller & runner
 ├── watcher.rs   # Always-on notify watcher for sub-second NVENC live preview & auto re-render
 └── window.rs    # tao + wry native desktop WebView (Wayland/NVIDIA/Fcitx5 ready)

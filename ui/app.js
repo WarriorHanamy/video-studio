@@ -161,6 +161,7 @@
 
     renderMediaBin();
     renderContextProjects();
+    renderP0Panel();
     renderCutsTab();
     renderDirectorFeed(!keepPlayhead);
     renderPinnedStrip();
@@ -345,6 +346,8 @@
           state.endSec = d;
         }
         drawRuler(d);
+        renderT1Lane(d);
+        renderSilenceLayer(d);
         renderFxLane(d);
         updateTimelineUI();
         updateBoxUI();
@@ -376,6 +379,8 @@
         state.endSec = dur;
       }
       drawRuler(dur);
+      renderT1Lane(dur);
+      renderSilenceLayer(dur);
       renderFxLane(dur);
       updateTimelineUI();
       updateBoxUI();
@@ -443,6 +448,208 @@
       const bh = Math.max(2, p * (h - 6));
       ctx.fillRect(i * bw, (h - bh) / 2, Math.max(1, bw - 1), bh);
     });
+  }
+
+  function renderT1Lane(dur) {
+    const lane = $('t1-lane');
+    if (!lane) return;
+    lane.innerHTML = '';
+    const segs = state.current?.p0?.transcript || [];
+    if (!segs.length) return;
+    const safeDur = Math.max(0.1, dur);
+    for (const s of segs) {
+      const a = Math.max(0, Math.min(safeDur, s.start));
+      const b = Math.max(a + 0.08, Math.min(safeDur, s.end));
+      const blk = document.createElement('div');
+      blk.className = `t1-block ${s.deleted ? 'deleted' : ''}`;
+      blk.style.left = `${(a / safeDur) * 100}%`;
+      blk.style.width = `${Math.max(1.8, ((b - a) / safeDur) * 100)}%`;
+      blk.textContent = s.text;
+      blk.title = `${fmtTime(a)}–${fmtTime(b)}\n${s.text}${s.secondary_text ? `\n${s.secondary_text}` : ''}`;
+      blk.onclick = (ev) => {
+        ev.stopPropagation();
+        $('video-main').currentTime = a;
+        updateTimelineUI();
+      };
+      lane.appendChild(blk);
+    }
+  }
+
+  function renderSilenceLayer(dur) {
+    const layer = $('silence-layer');
+    if (!layer) return;
+    layer.innerHTML = '';
+    const sils = state.current?.p0?.silences || [];
+    if (!sils.length) return;
+    const safeDur = Math.max(0.1, dur);
+    for (const s of sils) {
+      if (!s.cut) continue;
+      const a = Math.max(0, Math.min(safeDur, s.start));
+      const b = Math.max(a + 0.05, Math.min(safeDur, s.end));
+      const band = document.createElement('div');
+      band.className = 'silence-band';
+      band.style.left = `${(a / safeDur) * 100}%`;
+      band.style.width = `${Math.max(0.6, ((b - a) / safeDur) * 100)}%`;
+      band.title = `静音气口 ${a.toFixed(2)}s–${b.toFixed(2)}s (${s.duration.toFixed(2)}s)`;
+      layer.appendChild(band);
+    }
+  }
+
+  function ensureP0() {
+    if (!state.current) return null;
+    if (!state.current.p0) {
+      state.current.p0 = {
+        transcript: [],
+        silences: [],
+        subtitle_style: { enabled: true, preset: 'cinema_bilingual', show_secondary: true, font_size: 0, margin_v: 0, font_name: 'Noto Sans CJK SC' },
+        audio_mix: { loudnorm_enabled: false, target_lufs: -14.0, bgm_asset_id: null, bgm_stored_name: '', bgm_volume: 0.30, auto_ducking: true, bgm_fade_in: 0.8, bgm_fade_out: 1.2 },
+        zoom_fx: [],
+        speed_ramps: [],
+      };
+    }
+    return state.current.p0;
+  }
+
+  function renderP0Panel() {
+    const p0 = ensureP0();
+    if (!p0) return;
+
+    // 1. Silences summary bar
+    const sbar = $('p0-silence-bar');
+    const sils = p0.silences || [];
+    if (sils.length) {
+      const cutCount = sils.filter((s) => s.cut).length;
+      const cutSec = sils.filter((s) => s.cut).reduce((acc, s) => acc + s.duration, 0);
+      sbar.classList.remove('hidden');
+      sbar.innerHTML = `
+        <span>检测到 <strong>${sils.length}</strong> 处气口（${cutSec.toFixed(1)}s）</span>
+        <label class="p0-chk"><input id="p0-cut-silences-all" type="checkbox" ${cutCount > 0 ? 'checked' : ''} />剔除气口</label>
+      `;
+      $('p0-cut-silences-all').onchange = (e) => {
+        for (const s of p0.silences) s.cut = e.target.checked;
+        renderP0Panel();
+        const d = $('video-main').duration || currentVerObj()?.metadata?.duration_sec || 1;
+        renderSilenceLayer(d);
+      };
+    } else {
+      sbar.classList.add('hidden');
+    }
+
+    // 2. Subtitle style controls
+    const sub = p0.subtitle_style || {};
+    $('p0-sub-preset').value = sub.preset || 'cinema_bilingual';
+    $('p0-sub-enabled').checked = sub.enabled !== false;
+    $('p0-sub-bilingual').checked = sub.show_secondary !== false;
+
+    // 3. Transcript interactive list
+    const tlist = $('p0-transcript-list');
+    const segs = p0.transcript || [];
+    if (!segs.length) {
+      tlist.innerHTML = '<div class="muted">点击「🎙 Whisper」本地 GPU 识别或导入 SRT；点击句子可跳转，点 ✂ 删句即自动裁剪视频。</div>';
+    } else {
+      tlist.innerHTML = '';
+      for (const seg of segs) {
+        const row = document.createElement('div');
+        row.className = `p0-seg ${seg.deleted ? 'deleted' : ''}`;
+        row.innerHTML = `
+          <div class="p0-seg-top">
+            <span class="mono">${seg.start.toFixed(2)}s–${seg.end.toFixed(2)}s</span>
+            <button class="nle-btn nle-btn-xs push-right btn-seg-del" type="button">${seg.deleted ? '↩ 恢复' : '✂ 删句'}</button>
+          </div>
+          <div class="p0-seg-txt"></div>
+          ${seg.secondary_text ? '<div class="p0-seg-sub"></div>' : ''}
+        `;
+        row.querySelector('.p0-seg-txt').textContent = seg.text;
+        const subEl = row.querySelector('.p0-seg-sub');
+        if (subEl) subEl.textContent = seg.secondary_text;
+        row.onclick = () => {
+          $('video-main').currentTime = seg.start;
+          updateTimelineUI();
+        };
+        row.querySelector('.btn-seg-del').onclick = (ev) => {
+          ev.stopPropagation();
+          seg.deleted = !seg.deleted;
+          renderP0Panel();
+          const d = $('video-main').duration || currentVerObj()?.metadata?.duration_sec || 1;
+          renderT1Lane(d);
+        };
+        tlist.appendChild(row);
+      }
+    }
+
+    // 4. Audio Mix & Auto-Ducking BGM dropdown
+    const mix = p0.audio_mix || {};
+    const bgmSel = $('p0-bgm-select');
+    const audioAssets = (state.current.assets || []).filter((a) => a.kind === 'audio' || a.kind === 'voiceover');
+    bgmSel.innerHTML = '<option value="">（无背景音乐 — 先在「素材」拖入音频）</option>';
+    for (const a of audioAssets) {
+      const opt = document.createElement('option');
+      opt.value = a.id;
+      opt.textContent = `🎵 ${a.filename}`;
+      bgmSel.appendChild(opt);
+    }
+    bgmSel.value = mix.bgm_asset_id || '';
+    $('p0-bgm-vol').value = String(mix.bgm_volume ?? 0.30);
+    $('p0-bgm-vol-val').textContent = `${Math.round((mix.bgm_volume ?? 0.30) * 100)}%`;
+    $('p0-auto-duck').checked = mix.auto_ducking !== false;
+    $('p0-loudnorm').checked = !!mix.loudnorm_enabled;
+
+    // 5. Zoom FX & Speed Ramps list
+    const fxList = $('p0-fx-list');
+    fxList.innerHTML = '';
+    for (const z of p0.zoom_fx || []) {
+      const pill = document.createElement('div');
+      pill.className = 'p0-fx-pill';
+      pill.innerHTML = `<span>🎥 ${z.label || `${z.scale}× 推镜`} (${z.start.toFixed(1)}–${z.end.toFixed(1)}s)</span><button class="nle-btn nle-btn-xs" type="button">✕</button>`;
+      pill.querySelector('button').onclick = () => {
+        p0.zoom_fx = p0.zoom_fx.filter((x) => x.id !== z.id);
+        renderP0Panel();
+      };
+      fxList.appendChild(pill);
+    }
+    for (const r of p0.speed_ramps || []) {
+      const pill = document.createElement('div');
+      pill.className = 'p0-fx-pill';
+      pill.innerHTML = `<span>⚡ ${r.label || `${r.speed}×`} (${r.start.toFixed(1)}–${r.end.toFixed(1)}s)</span><button class="nle-btn nle-btn-xs" type="button">✕</button>`;
+      pill.querySelector('button').onclick = () => {
+        p0.speed_ramps = p0.speed_ramps.filter((x) => x.id !== r.id);
+        renderP0Panel();
+      };
+      fxList.appendChild(pill);
+    }
+  }
+
+  async function saveOrCompileP0(compile = false, label = '') {
+    const p0 = ensureP0();
+    if (!p0 || !state.current) return;
+    p0.subtitle_style.preset = $('p0-sub-preset').value;
+    p0.subtitle_style.enabled = $('p0-sub-enabled').checked;
+    p0.subtitle_style.show_secondary = $('p0-sub-bilingual').checked;
+    p0.audio_mix.bgm_asset_id = $('p0-bgm-select').value || null;
+    p0.audio_mix.bgm_volume = Number($('p0-bgm-vol').value) || 0.3;
+    p0.audio_mix.auto_ducking = $('p0-auto-duck').checked;
+    p0.audio_mix.loudnorm_enabled = $('p0-loudnorm').checked;
+
+    const pid = encodeURIComponent(state.current.id);
+    if (compile) setGlobalStatus('blue', '0-Token 单次 NVENC 编译 P0 剪辑…');
+    try {
+      const res = await api(`/api/projects/${pid}/p0/state`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          p0,
+          compile,
+          base_version: state.activeVersion,
+          label: label || undefined,
+        }),
+      });
+      if (res.project) state.current = res.project;
+      renderP0Panel();
+      if (compile) setGlobalStatus('ok', '就绪');
+    } catch (err) {
+      setGlobalStatus('red', 'P0 编译失败');
+      alert(`P0 编译失败:\n${err.message}`);
+    }
   }
 
   function renderFxLane(dur) {
@@ -1160,6 +1367,7 @@
       state.pinnedAssetIds.add(rec.id);
     }
     renderMediaBin();
+    renderP0Panel();
     renderPinnedStrip();
     updateInspector();
     return rec;
@@ -1253,7 +1461,7 @@
     $('btn-open-settings').onclick = () => $('settings-modal').classList.remove('hidden');
 
     // Left Dock Tabs
-    const ltabs = [['ltab-bin', 'lpanel-bin'], ['ltab-ctx', 'lpanel-ctx'], ['ltab-code', 'lpanel-code'], ['ltab-cuts', 'lpanel-cuts']];
+    const ltabs = [['ltab-p0', 'lpanel-p0'], ['ltab-bin', 'lpanel-bin'], ['ltab-ctx', 'lpanel-ctx'], ['ltab-code', 'lpanel-code'], ['ltab-cuts', 'lpanel-cuts']];
     ltabs.forEach(([t, p]) => {
       $(t).onclick = () => {
         ltabs.forEach(([tt, pp]) => {
@@ -1261,8 +1469,141 @@
           $(pp).classList.toggle('active', pp === p);
         });
         if (t === 'ltab-code') loadCodeFiles();
+        if (t === 'ltab-p0') renderP0Panel();
       };
     });
+
+    // P0 Workbench bindings
+    $('btn-p0-transcribe').onclick = async () => {
+      if (!state.current) return alert('请先打开一个视频工程');
+      setGlobalStatus('blue', '本地 GPU Whisper 词级语音识别中…');
+      try {
+        state.current = await api(`/api/projects/${encodeURIComponent(state.current.id)}/p0/transcribe`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        renderP0Panel();
+        const d = $('video-main').duration || currentVerObj()?.metadata?.duration_sec || 1;
+        renderT1Lane(d);
+        setGlobalStatus('ok', '就绪');
+      } catch (err) {
+        setGlobalStatus('red', 'Whisper 失败');
+        alert(`本地 Whisper 识别失败:\n${err.message}`);
+      }
+    };
+
+    $('btn-p0-silence').onclick = async () => {
+      if (!state.current) return alert('请先打开一个视频工程');
+      setGlobalStatus('blue', '检测静音气口中…');
+      try {
+        state.current = await api(`/api/projects/${encodeURIComponent(state.current.id)}/p0/detect-silence`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ noise_db: -35.0, min_dur: 0.55 }),
+        });
+        renderP0Panel();
+        const d = $('video-main').duration || currentVerObj()?.metadata?.duration_sec || 1;
+        renderSilenceLayer(d);
+        setGlobalStatus('ok', '就绪');
+      } catch (err) {
+        setGlobalStatus('red', '气口检测失败');
+        alert(`静音气口检测失败: ${err.message}`);
+      }
+    };
+
+    $('btn-p0-bilingual').onclick = async () => {
+      if (!state.current) return alert('请先打开一个视频工程');
+      const lang = prompt('双语字幕第二语言（例如 English 或 简体中文）：', 'English');
+      if (!lang || !lang.trim()) return;
+      try {
+        await api(`/api/projects/${encodeURIComponent(state.current.id)}/p0/translate-bilingual`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target_lang: lang.trim() }),
+        });
+      } catch (err) {
+        alert(`双语翻译启动失败: ${err.message}`);
+      }
+    };
+
+    $('inp-p0-srt').onchange = async (e) => {
+      const f = e.target.files[0];
+      e.target.value = '';
+      if (!f || !state.current) return;
+      const text = await f.text();
+      try {
+        state.current = await api(`/api/projects/${encodeURIComponent(state.current.id)}/p0/import-srt`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ srt_text: text }),
+        });
+        renderP0Panel();
+        const d = $('video-main').duration || currentVerObj()?.metadata?.duration_sec || 1;
+        renderT1Lane(d);
+      } catch (err) {
+        alert(`SRT 导入失败: ${err.message}`);
+      }
+    };
+
+    $('p0-bgm-vol').oninput = (e) => {
+      $('p0-bgm-vol-val').textContent = `${Math.round(Number(e.target.value) * 100)}%`;
+    };
+
+    $('btn-p0-add-zoom').onclick = () => {
+      const p0 = ensureP0();
+      if (!p0) return;
+      const scale = Number($('p0-zoom-scale').value) || 1.8;
+      let cx = 0.5, cy = 0.5;
+      if (state.normBox) {
+        cx = (state.normBox.x0 + state.normBox.x1) / 2;
+        cy = (state.normBox.y0 + state.normBox.y1) / 2;
+      }
+      p0.zoom_fx.push({
+        id: `zoom_${Date.now().toString(36)}`,
+        start: Number(state.startSec.toFixed(3)),
+        end: Number(state.endSec.toFixed(3)),
+        cx: Number(cx.toFixed(4)),
+        cy: Number(cy.toFixed(4)),
+        scale,
+        ramp_sec: 0.55,
+        label: `推镜 ${scale}×`,
+      });
+      renderP0Panel();
+    };
+
+    $('btn-p0-add-ramp').onclick = () => {
+      const p0 = ensureP0();
+      if (!p0) return;
+      const raw = $('p0-ramp-preset').value || 'bullet_time:0.45';
+      const [mode, spdStr] = raw.split(':');
+      const speed = Number(spdStr) || 0.5;
+      const label = mode === 'bullet_time' ? `子弹时间 ${speed}×` : `${speed}× 变速`;
+      p0.speed_ramps.push({
+        id: `ramp_${Date.now().toString(36)}`,
+        start: Number(state.startSec.toFixed(3)),
+        end: Number(state.endSec.toFixed(3)),
+        speed,
+        mode,
+        label,
+      });
+      renderP0Panel();
+    };
+
+    $('btn-p0-compile').onclick = () => {
+      const p0 = ensureP0();
+      if (!p0) return;
+      const tags = [];
+      if ((p0.silences || []).some((s) => s.cut)) tags.push('删气口');
+      if ((p0.transcript || []).some((s) => s.deleted)) tags.push('文本删句');
+      if ($('p0-sub-enabled').checked && (p0.transcript || []).length) tags.push('字幕');
+      if ($('p0-bgm-select').value) tags.push($('p0-auto-duck').checked ? 'BGM闪避' : 'BGM混音');
+      if ($('p0-loudnorm').checked) tags.push('-14LUFS');
+      if ((p0.zoom_fx || []).length) tags.push('平滑推镜');
+      if ((p0.speed_ramps || []).length) tags.push('曲线变速');
+      const label = tags.length ? tags.join(' + ') : 'P0 实时重编译';
+      saveOrCompileP0(true, label);
+    };
 
     $('code-file-select').onchange = (e) => openCodeFile(e.target.value);
 

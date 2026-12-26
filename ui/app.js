@@ -26,6 +26,8 @@
     liveRenderDetail: '',
     liveTickTimer: null,
     finalFlashTimer: null,
+    renderedMsgKey: '',
+    feedPinnedBottom: true,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -160,7 +162,7 @@
     renderMediaBin();
     renderContextProjects();
     renderCutsTab();
-    renderDirectorFeed();
+    renderDirectorFeed(!keepPlayhead);
     renderPinnedStrip();
     updateCodeTruthBadge();
     await loadCodeFiles();
@@ -655,78 +657,146 @@
   }
 
   // ---- Persistent Right Director Thread ----
-  function renderDirectorFeed() {
+  function isFeedNearBottom(feed) {
+    return feed.scrollHeight - feed.scrollTop - feed.clientHeight < 64;
+  }
+
+  function syncScrollBottomBtn() {
+    const feed = $('director-feed');
+    const btn = $('btn-scroll-bottom');
+    if (!feed || !btn) return;
+    const hasOverflow = feed.scrollHeight > feed.clientHeight + 24;
+    const atBottom = isFeedNearBottom(feed);
+    state.feedPinnedBottom = atBottom;
+    btn.classList.toggle('hidden', !hasOverflow || atBottom);
+  }
+
+  function scrollFeedToBottom(force = false) {
+    const feed = $('director-feed');
+    if (!feed) return;
+    if (!force && !state.feedPinnedBottom) {
+      syncScrollBottomBtn();
+      return;
+    }
+    state.feedPinnedBottom = true;
+    requestAnimationFrame(() => {
+      feed.scrollTop = feed.scrollHeight;
+      syncScrollBottomBtn();
+    });
+  }
+
+  function renderDirectorFeed(forceScroll = false) {
     const feed = $('director-feed');
     const msgs = state.current?.messages || [];
+    const pid = state.current ? encodeURIComponent(state.current.id) : '';
+    const lastId = msgs.length ? msgs[msgs.length - 1].id : '';
+    const nextKey = `${pid}:${msgs.length}:${lastId}`;
+
+    const wasPinned = forceScroll || state.feedPinnedBottom || isFeedNearBottom(feed);
+
+    if (state.renderedMsgKey !== nextKey) {
+      state.renderedMsgKey = nextKey;
+      // Remove all non-live children cleanly, preserving scroll when not pinned
+      const liveCard = $('live-director-card');
+      feed.innerHTML = '';
+      if (!msgs.length) {
+        const empty = document.createElement('div');
+        empty.id = 'director-empty-box';
+        empty.className = 'director-empty';
+        empty.innerHTML = `
+          <div class="director-empty-title">持久导演线程 · Codex Astra (≥ High)</div>
+          <p class="muted">选好下方时间轴区间、在画面框选区域、或在左侧挂载参考工程与素材，直接发自然语言指令即可执行手术刀级 FFmpeg 渲染。</p>`;
+        feed.appendChild(empty);
+      } else {
+        for (const m of msgs) {
+          const div = document.createElement('div');
+          div.className = `dmsg ${m.role === 'user' ? 'dmsg-user' : m.role === 'error' ? 'dmsg-error' : ''}`;
+          const badge = m.role === 'user' ? '你' : m.role === 'error' ? '渲染错误' : `Astra (${m.reasoning_effort || 'high'})`;
+          const meta = `${m.anchor_summary || ''}${m.elapsed_ms ? ` · ${(m.elapsed_ms / 1000).toFixed(1)}s` : ''}`;
+          let extra = '';
+          if (m.role === 'director' && m.version != null) {
+            extra = `<img class="dmsg-sb" src="/api/projects/${pid}/versions/${m.version}/storyboard" alt="storyboard" />`;
+          }
+          div.innerHTML = `
+            <div class="dmsg-head"><strong>${badge}</strong><span class="mono">${meta}</span></div>
+            <div class="dmsg-body"></div>
+            ${extra}
+          `;
+          div.querySelector('.dmsg-body').textContent = m.text;
+          const img = div.querySelector('.dmsg-sb');
+          if (img) {
+            img.onclick = () => showInspect(`v${m.version} 审片接触表`, `<img src="${img.src}" style="width:100%;border-radius:6px" />`);
+            img.onload = () => { if (state.feedPinnedBottom) scrollFeedToBottom(true); };
+          }
+          feed.appendChild(div);
+        }
+      }
+      if (liveCard) feed.appendChild(liveCard);
+    }
+
+    renderLiveDirectorCard(wasPinned);
+  }
+
+  function renderLiveDirectorCard(shouldAutoScroll = false) {
+    const feed = $('director-feed');
+    if (!feed) return;
     const active = state.jobs.find(
       (j) => j.status === 'running' && (!state.current || j.project_id === state.current.id)
     );
-    if (!msgs.length && !active) {
-      feed.innerHTML = `
-        <div class="director-empty">
-          <div class="director-empty-title">持久导演线程 · Codex Astra (≥ High)</div>
-          <p class="muted">选好下方时间轴区间、在画面框选区域、或在左侧挂载参考工程与素材，直接发自然语言指令即可执行手术刀级 FFmpeg 渲染。</p>
-        </div>`;
+    const prevCard = $('live-director-card');
+    const wasPinned = shouldAutoScroll || state.feedPinnedBottom || isFeedNearBottom(feed);
+
+    if (!active) {
+      if (prevCard) prevCard.remove();
+      if (wasPinned) scrollFeedToBottom(true);
+      else syncScrollBottomBtn();
       return;
     }
-    feed.innerHTML = '';
-    const pid = encodeURIComponent(state.current.id);
-    for (const m of msgs) {
-      const div = document.createElement('div');
-      div.className = `dmsg ${m.role === 'user' ? 'dmsg-user' : m.role === 'error' ? 'dmsg-error' : ''}`;
-      const badge = m.role === 'user' ? '你' : m.role === 'error' ? '渲染错误' : `Astra (${m.reasoning_effort || 'high'})`;
-      const meta = `${m.anchor_summary || ''}${m.elapsed_ms ? ` · ${(m.elapsed_ms / 1000).toFixed(1)}s` : ''}`;
-      let extra = '';
-      if (m.role === 'director' && m.version != null) {
-        extra = `<img class="dmsg-sb" src="/api/projects/${pid}/versions/${m.version}/storyboard?t=${Date.now()}" alt="storyboard" />`;
-      }
-      div.innerHTML = `
-        <div class="dmsg-head"><strong>${badge}</strong><span class="mono">${meta}</span></div>
-        <div class="dmsg-body"></div>
-        ${extra}
-      `;
-      div.querySelector('.dmsg-body').textContent = m.text;
-      const img = div.querySelector('.dmsg-sb');
-      if (img) img.onclick = () => showInspect(`v${m.version} 审片接触表`, `<img src="${img.src}" style="width:100%;border-radius:6px" />`);
-      feed.appendChild(div);
-    }
 
-    // Live streaming Astra execution card
-    if (active) {
-      const elapsedSec = getJobElapsedSec(active);
-      const card = document.createElement('div');
+    const emptyBox = $('director-empty-box');
+    if (emptyBox) emptyBox.remove();
+
+    const card = prevCard || document.createElement('div');
+    if (!prevCard) {
       card.id = 'live-director-card';
       card.className = 'dmsg dmsg-live';
-      const head = document.createElement('div');
-      head.className = 'dmsg-head';
-      head.innerHTML = `<strong><span class="dot dot-${active.light} pulse"></span> Astra (${active.reasoning_effort}) 实时执行中</strong><span id="live-card-timer" class="mono">${active.id} · ${elapsedSec.toFixed(1)}s</span>`;
-      card.appendChild(head);
-
-      const list = document.createElement('div');
-      list.className = 'live-step-list';
-      for (const st of (active.steps || []).slice(-6)) {
-        const item = document.createElement('div');
-        item.className = 'live-step-item';
-        const ts = document.createElement('span');
-        ts.className = 'live-step-ts';
-        ts.textContent = st.ts;
-        const txt = document.createElement('span');
-        txt.textContent = st.label === 'Astra 实时进展' ? st.detail : `${st.label}${st.detail ? ` — ${st.detail}` : ''}`;
-        item.appendChild(ts);
-        item.appendChild(txt);
-        list.appendChild(item);
-      }
-      if (state.liveRenderDetail) {
-        const item = document.createElement('div');
-        item.className = 'live-step-item';
-        item.style.borderLeftColor = 'var(--accent-hi)';
-        item.textContent = state.liveRenderDetail;
-        list.appendChild(item);
-      }
-      card.appendChild(list);
+      feed.appendChild(card);
+    } else if (feed.lastElementChild !== card) {
       feed.appendChild(card);
     }
-    feed.scrollTop = feed.scrollHeight;
+
+    const elapsedSec = getJobElapsedSec(active);
+    card.innerHTML = '';
+    const head = document.createElement('div');
+    head.className = 'dmsg-head';
+    head.innerHTML = `<strong><span class="dot dot-${active.light} pulse"></span> Astra (${active.reasoning_effort}) 实时执行中</strong><span id="live-card-timer" class="mono">${active.id} · ${elapsedSec.toFixed(1)}s</span>`;
+    card.appendChild(head);
+
+    const list = document.createElement('div');
+    list.className = 'live-step-list';
+    for (const st of (active.steps || []).slice(-8)) {
+      const item = document.createElement('div');
+      item.className = 'live-step-item';
+      const ts = document.createElement('span');
+      ts.className = 'live-step-ts';
+      ts.textContent = st.ts;
+      const txt = document.createElement('span');
+      txt.textContent = st.label === 'Astra 实时进展' ? st.detail : `${st.label}${st.detail ? ` — ${st.detail}` : ''}`;
+      item.appendChild(ts);
+      item.appendChild(txt);
+      list.appendChild(item);
+    }
+    if (state.liveRenderDetail) {
+      const item = document.createElement('div');
+      item.className = 'live-step-item';
+      item.style.borderLeftColor = 'var(--accent-hi)';
+      item.textContent = state.liveRenderDetail;
+      list.appendChild(item);
+    }
+    card.appendChild(list);
+
+    if (wasPinned) scrollFeedToBottom(true);
+    else syncScrollBottomBtn();
   }
 
   function renderPinnedStrip() {
@@ -848,7 +918,7 @@
     state.jobs = d.jobs || [];
     renderLiveJobBanner();
     updateCodeTruthBadge();
-    renderDirectorFeed();
+    renderLiveDirectorCard(false);
   }
 
   function renderLiveJobBanner() {
@@ -887,7 +957,7 @@
       renderLiveJobBanner();
       updateCodeTruthBadge();
       if (state.current && job.project_id === state.current.id) {
-        renderDirectorFeed();
+        renderLiveDirectorCard(false);
         if (job.status === 'error') {
           await loadProject(state.current.id, { keepPlayhead: true, skipMedia: true });
         }
@@ -940,7 +1010,7 @@
         badge.classList.remove('hot');
       }
       renderLiveJobBanner();
-      renderDirectorFeed();
+      renderLiveDirectorCard(false);
     });
 
     es.addEventListener('live_preview_ready', async (ev) => {
@@ -1347,6 +1417,10 @@
       tlDrag = null;
     };
 
+    // Director Feed sticky scroll & jump-to-latest pill
+    $('director-feed').addEventListener('scroll', syncScrollBottomBtn, { passive: true });
+    $('btn-scroll-bottom').onclick = () => scrollFeedToBottom(true);
+
     // Director Submit & Voice
     $('btn-voice').onclick = toggleVoice;
     $('director-form').onsubmit = async (e) => {
@@ -1357,6 +1431,7 @@
       const effort = $('effort-select').value;
       const anchor = buildAnchorPayload();
       $('prompt-input').value = '';
+      state.feedPinnedBottom = true;
       try {
         await api(`/api/projects/${encodeURIComponent(state.current.id)}/direct`, {
           method: 'POST',
@@ -1369,6 +1444,7 @@
           }),
         });
         await loadProject(state.current.id, { keepPlayhead: true, skipMedia: true });
+        scrollFeedToBottom(true);
       } catch (err) {
         alert(`派发失败: ${err.message}`);
       }

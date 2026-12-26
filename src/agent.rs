@@ -149,12 +149,6 @@ impl JobManager {
         let mut jobs = self.jobs.write().await;
         if let Some(j) = jobs.iter_mut().find(|x| x.id == job_id) {
             j.elapsed_ms = elapsed_ms;
-            let snap = j.clone();
-            drop(jobs);
-            let _ = self.events.send(StudioEvent {
-                kind: "job_update".to_string(),
-                payload: serde_json::to_value(snap).unwrap_or_default(),
-            });
         }
     }
 
@@ -984,14 +978,14 @@ impl JobManager {
                                 let mut pushed_msg = false;
                                 for (run_id, text) in &snap.assistant_msgs {
                                     if run_id == active_run && !text.trim().is_empty() {
-                                        let norm = text.trim().to_string();
-                                        if seen_texts.insert(norm.clone()) {
-                                            let first_line = norm
-                                                .lines()
-                                                .find(|l| !l.trim().is_empty())
-                                                .unwrap_or(&norm);
-                                            let short_detail: String =
-                                                first_line.chars().take(180).collect();
+                                        let norm = text.trim();
+                                        let first_line = norm
+                                            .lines()
+                                            .find(|l| !l.trim().is_empty())
+                                            .unwrap_or(norm);
+                                        let short_detail: String =
+                                            first_line.chars().take(180).collect();
+                                        if seen_texts.insert(short_detail.clone()) {
                                             tail_mgr
                                                 .push_step(
                                                     &tail_job_id,

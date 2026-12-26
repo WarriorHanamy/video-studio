@@ -22,6 +22,8 @@
         </div>
 
         <div class="nle-status-bar">
+          <span id="badge-code" class="nle-tag">纯 MP4</span>
+          <button id="btn-recover-top" class="nle-btn nle-btn-xs hidden" type="button" title="让 Astra 逆向分析 MP4 恢复为可编辑 scene.json + pipeline.py">🧬 恢复为 Code</button>
           <span id="badge-hw" class="nle-tag">NVENC</span>
           <span id="badge-model" class="nle-tag tag-astra">gpt-6.3-astra · high</span>
           <div id="global-status" class="nle-status-pill">
@@ -38,8 +40,9 @@
         <aside class="nle-left-dock">
           <div class="dock-tabs">
             <button id="ltab-bin" class="dock-tab active" type="button">素材库 <span id="cnt-bin" class="cnt">0</span></button>
-            <button id="ltab-ctx" class="dock-tab" type="button">关联工程 <span id="cnt-ctx" class="cnt">0</span></button>
-            <button id="ltab-cuts" class="dock-tab" type="button">版本栈 <span id="cnt-cuts" class="cnt">0</span></button>
+            <button id="ltab-ctx" class="dock-tab" type="button">工程 <span id="cnt-ctx" class="cnt">0</span></button>
+            <button id="ltab-code" class="dock-tab" type="button">&lt;/&gt; Code</button>
+            <button id="ltab-cuts" class="dock-tab" type="button">版本 <span id="cnt-cuts" class="cnt">0</span></button>
           </div>
 
           <!-- LEFT PANEL 1: PERSISTENT MEDIA BIN -->
@@ -72,7 +75,22 @@
             </div>
           </div>
 
-          <!-- LEFT PANEL 3: NON-DESTRUCTIVE CUTS / VERSIONS -->
+          <!-- LEFT PANEL 3: CODE-AS-TRUTH (SCENE.JSON + PIPELINE.PY) -->
+          <div id="lpanel-code" class="dock-panel">
+            <div class="code-truth-bar">
+              <div class="row-gap">
+                <select id="code-file-select" class="nle-select nle-select-xs flex-1" aria-label="选择 Code 文件"></select>
+                <button id="btn-recover-code" class="nle-btn nle-btn-xs" type="button" title="从纯 MP4 逆向恢复或重建 code/">🧬 逆向恢复</button>
+              </div>
+              <div id="code-status-hint" class="muted">纯 MP4 尚未恢复为 Code：点击「逆向恢复」或直接发一条剪辑指令，Astra 将自动生成 scene.json + pipeline.py。</div>
+            </div>
+            <textarea id="code-editor" class="code-editor mono" spellcheck="false" placeholder="// 恢复为 Code-as-Truth 后，在此直接查看/微调 scene.json 与 pipeline.py"></textarea>
+            <div class="code-truth-actions">
+              <button id="btn-save-render-code" class="nle-btn nle-btn-accent nle-btn-xs flex-1" type="button">▶ 保存 Code 并从母片确定性重渲染 (0 Token)</button>
+            </div>
+          </div>
+
+          <!-- LEFT PANEL 4: NON-DESTRUCTIVE CUTS / VERSIONS -->
           <div id="lpanel-cuts" class="dock-panel">
             <div id="cuts-list" class="dock-scroll">
               <div class="dock-empty">导入视频后显示非破坏性版本历史。</div>

@@ -4,6 +4,10 @@ Application-native, single-binary **Rust Agentic NLE (Non-Linear Video Editor)**
 
 ## Design Philosophy
 
+- **Code as Truth (Even When Input Is Only a Raw `.mp4`)**:
+  - Never chain lossy re-encodes (`v0.mp4 → v1.mp4 → v2.mp4`). Every production is backed by a Git-versioned `code/` workspace (`code/scene.json` + `code/pipeline.py`) that compiles every version in **one clean pass from immutable `source.mp4` + `assets/`**.
+  - **MP4 → Code Reverse Recovery**: When you start from a raw `.mp4` alone, Video Studio runs structural `ffmpeg` analysis (scene-cut detection, silence spans, keyframe extraction → `analysis/probe_report.json`) and invokes **Astra (`gpt-6.3-astra`, `reasoningEffort >= high`)** to inspect the frames & any linked projects and reconstruct an editable declarative `code/scene.json` + executable `code/pipeline.py`.
+  - **Direct Code Tweak + 0-Token Re-Render**: Inspect and edit `code/scene.json` or `code/pipeline.py` right inside the `</> Code` dock tab, view exact `git diff` per version, and re-render deterministically with zero LLM tokens.
 - **No Fast/Slow Model Split**: Video editing demands frame-accurate timing, audio/video sync, and visual restraint on every pass. Every edit runs unified **Codex (`gpt-6.3-astra`)** with **`reasoningEffort` enforced at `high` or `xhigh`** (never downgraded).
 - **Persistent Production Bundle per MP4**: Each primary `.mp4` lives as a durable production (`production.json`) preserving:
   - Non-destructive version stack (`v0` immutable source → `v1`, `v2`, … each with `render.mp4`, `storyboard.png`, and reproducible `cut.sh`)

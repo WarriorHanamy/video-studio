@@ -4,12 +4,12 @@ mod media;
 mod project;
 mod window;
 
-use crate::agent::{DirectorEditRequest, JobManager, StudioEvent};
+use crate::agent::{DirectorEditRequest, JobManager, RecoverCodeRequest, StudioEvent};
 use crate::config::AppConfig;
 use crate::media::{capture_frame_png, detect_nvenc};
 use crate::project::{CueMarker, EditAnchor, ProjectStore};
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -76,6 +76,23 @@ struct TimelineStateReq {
     markers: Vec<CueMarker>,
     #[serde(default)]
     last_selection: Option<EditAnchor>,
+}
+
+#[derive(Deserialize)]
+struct CodeFileQuery {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct WriteCodeFileReq {
+    path: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct RenderCodeReq {
+    #[serde(default)]
+    label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -349,6 +366,119 @@ async fn api_remove_context_project(
     Ok(Json(serde_json::json!(proj)))
 }
 
+// ---- Code-as-Truth APIs ----
+
+async fn api_recover_code(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<RecoverCodeRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = st.cfg.read().await.clone();
+    let job = st
+        .jobs
+        .clone()
+        .start_recover_code(cfg, st.store.clone(), id, req)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(serde_json::json!({ "job": job })))
+}
+
+async fn api_list_code_files(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let proj = st
+        .store
+        .load(&id)
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let files = st
+        .store
+        .list_code_files(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "code_ready": proj.code_ready,
+        "code_summary": proj.code_summary,
+        "files": files,
+    })))
+}
+
+async fn api_read_code_file(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<CodeFileQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let content = st
+        .store
+        .read_code_file(&id, &q.path)
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "path": q.path,
+        "content": content,
+    })))
+}
+
+async fn api_write_code_file(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<WriteCodeFileReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    st.store
+        .write_code_file(&id, &req.path, &req.content)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "ok": true, "path": req.path })))
+}
+
+async fn api_render_from_code(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<RenderCodeReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cfg = st.cfg.read().await.clone();
+    let label = req
+        .label
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "手动改 Code 确定性重渲染".to_string());
+    let ver = st
+        .store
+        .render_from_code(&cfg, &id, label)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+
+    let _ = st.events.send(StudioEvent {
+        kind: "version_created".to_string(),
+        payload: serde_json::json!({
+            "project_id": id,
+            "version": ver,
+        }),
+    });
+    Ok(Json(serde_json::json!({ "version": ver })))
+}
+
+async fn api_version_diff(
+    State(st): State<AppState>,
+    AxumPath((id, ver)): AxumPath<(String, u32)>,
+) -> Response {
+    let Ok(proj) = st.store.load(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(vrec) = proj.versions.iter().find(|v| v.version == ver) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if vrec.git_commit.is_empty() {
+        return (
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "（该版本无 Git 代码提交记录）",
+        )
+            .into_response();
+    }
+    match st.store.git_show_commit(&id, &vrec.git_commit).await {
+        Ok(diff) => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], diff).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+// ---- Media Streaming & Assets ----
+
 async fn stream_file_with_range(path: &Path, headers: &HeaderMap, content_type: &str) -> Response {
     let Ok(meta) = tokio::fs::metadata(path).await else {
         return StatusCode::NOT_FOUND.into_response();
@@ -484,10 +614,15 @@ async fn api_version_script(
     let Ok(vdir) = st.store.version_dir(&id, ver) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Ok(text) = fs::read_to_string(vdir.join("cut.sh")) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+    if let Ok(text) = fs::read_to_string(vdir.join("cut.sh")) {
+        return ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response();
+    }
+    if let Ok(code_dir) = st.store.code_dir(&id)
+        && let Ok(text) = fs::read_to_string(code_dir.join("pipeline.py"))
+    {
+        return ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
 async fn api_capture_frame(
@@ -696,6 +831,19 @@ fn build_router(state: AppState) -> Router {
             "/api/projects/{id}/context-projects/{ctx_id}",
             delete(api_remove_context_project),
         )
+        // Code-as-Truth routes
+        .route("/api/projects/{id}/recover-code", post(api_recover_code))
+        .route("/api/projects/{id}/code", get(api_list_code_files))
+        .route(
+            "/api/projects/{id}/code/file",
+            get(api_read_code_file).put(api_write_code_file),
+        )
+        .route("/api/projects/{id}/render-code", post(api_render_from_code))
+        .route(
+            "/api/projects/{id}/versions/{ver}/diff",
+            get(api_version_diff),
+        )
+        // Media & rendering
         .route(
             "/api/projects/{id}/versions/{ver}/video",
             get(api_version_video),

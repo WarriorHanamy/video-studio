@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
@@ -28,6 +28,29 @@ pub struct FilmstripMeta {
     pub tile_width: u32,
     pub tile_height: u32,
     pub duration_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyframeInfo {
+    pub index: usize,
+    pub time_sec: f64,
+    pub reason: String, // "scene_cut" | "overview"
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SilenceSpan {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub duration_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SceneAnalysis {
+    pub metadata: VideoMetadata,
+    pub scene_cuts_sec: Vec<f64>,
+    pub keyframes: Vec<KeyframeInfo>,
+    pub silences: Vec<SilenceSpan>,
 }
 
 fn parse_fraction(s: &str) -> f64 {
@@ -193,7 +216,6 @@ pub async fn detect_nvenc(ffmpeg_bin: &str) -> bool {
     if !text.contains("h264_nvenc") {
         return false;
     }
-    // Fail-fast real probe: verify GPU driver actually initializes NVENC (1-frame null test)
     let probe = Command::new(ffmpeg_bin)
         .args([
             "-v",
@@ -228,7 +250,7 @@ pub async fn generate_filmstrip(
     let tile_w = 160u32;
     let tile_h = 90u32;
     let vf = format!(
-        "fps={fps_expr:.6},scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:color=0x0f172a,tile={count}x1"
+        "fps={fps_expr:.6},scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:color=0x07080a,tile={count}x1"
     );
 
     let out = Command::new(ffmpeg_bin)
@@ -355,7 +377,7 @@ pub async fn generate_storyboard(
         String::new()
     };
     let vf = format!(
-        "fps={fps_expr:.6},scale=480:-2{draw_ts},tile=3x2:padding=4:margin=4:color=0x0f172a"
+        "fps={fps_expr:.6},scale=480:-2{draw_ts},tile=3x2:padding=4:margin=4:color=0x07080a"
     );
 
     let out = Command::new(ffmpeg_bin)
@@ -374,6 +396,131 @@ pub async fn generate_storyboard(
         );
     }
     Ok(())
+}
+
+/// Structural analysis of a raw MP4 for Astra Code-as-Truth reverse recovery:
+/// detects scene cuts, audio silence spans, and extracts crisp inspection keyframes.
+pub async fn analyze_mp4_structure(
+    ffmpeg_bin: &str,
+    ffprobe_bin: &str,
+    video_path: &Path,
+    analysis_dir: &Path,
+) -> Result<SceneAnalysis> {
+    let meta = probe_video(ffprobe_bin, video_path).await?;
+    let kf_dir = analysis_dir.join("keyframes");
+    fs::create_dir_all(&kf_dir)?;
+
+    // 1. Detect scene transitions via ffmpeg showinfo
+    let mut scene_cuts = Vec::new();
+    if let Ok(out) = Command::new(ffmpeg_bin)
+        .args(["-i"])
+        .arg(video_path)
+        .args(["-vf", "select='gt(scene,0.28)',showinfo", "-f", "null", "-"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+    {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for line in stderr.lines() {
+            if let Some(pos) = line.find("pts_time:") {
+                let rest = &line[pos + 9..];
+                let num_str = rest.split_whitespace().next().unwrap_or("");
+                if let Ok(t) = num_str.parse::<f64>()
+                    && scene_cuts
+                        .last()
+                        .map(|&prev: &f64| (t - prev).abs() > 0.8)
+                        .unwrap_or(true)
+                {
+                    scene_cuts.push((t * 1000.0).round() / 1000.0);
+                    if scene_cuts.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Detect silence spans if audio exists
+    let mut silences = Vec::new();
+    if meta.has_audio
+        && let Ok(out) = Command::new(ffmpeg_bin)
+            .args(["-i"])
+            .arg(video_path)
+            .args(["-af", "silencedetect=noise=-35dB:d=0.6", "-f", "null", "-"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+    {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let mut cur_start: Option<f64> = None;
+        for line in stderr.lines() {
+            if let Some(p) = line.find("silence_start:") {
+                let v = line[p + 14..].split_whitespace().next().unwrap_or("");
+                cur_start = v.parse::<f64>().ok();
+            } else if let Some(p) = line.find("silence_end:") {
+                let rest = &line[p + 12..];
+                let end_s = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .parse::<f64>()
+                    .ok();
+                if let (Some(st), Some(en)) = (cur_start.take(), end_s) {
+                    silences.push(SilenceSpan {
+                        start_sec: (st * 1000.0).round() / 1000.0,
+                        end_sec: (en * 1000.0).round() / 1000.0,
+                        duration_sec: ((en - st).max(0.0) * 1000.0).round() / 1000.0,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Extract 6 evenly-spaced overview frames + up to 4 scene-cut frames for Astra visual inspection
+    let dur = meta.duration_sec.max(0.2);
+    let mut sample_points: Vec<(f64, &str)> = (0..6)
+        .map(|i| {
+            let frac = (i as f64 + 0.5) / 6.0;
+            (((dur * frac) * 1000.0).round() / 1000.0, "overview")
+        })
+        .collect();
+    for &cut in scene_cuts.iter().take(4) {
+        if sample_points.iter().all(|(t, _)| (t - cut).abs() > 0.7) {
+            sample_points.push((cut, "scene_cut"));
+        }
+    }
+    sample_points.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut keyframes = Vec::new();
+    for (idx, (t, reason)) in sample_points.into_iter().enumerate() {
+        let fname = format!("kf_{:02}_{:.2}s_{}.png", idx + 1, t, reason);
+        let out_png = kf_dir.join(&fname);
+        if capture_frame_png(ffmpeg_bin, video_path, t, &out_png)
+            .await
+            .is_ok()
+        {
+            keyframes.push(KeyframeInfo {
+                index: idx + 1,
+                time_sec: t,
+                reason: reason.to_string(),
+                path: out_png.to_string_lossy().to_string(),
+            });
+        }
+    }
+
+    let analysis = SceneAnalysis {
+        metadata: meta,
+        scene_cuts_sec: scene_cuts,
+        keyframes,
+        silences,
+    };
+    fs::write(
+        analysis_dir.join("probe_report.json"),
+        serde_json::to_string_pretty(&analysis)?,
+    )?;
+    Ok(analysis)
 }
 
 #[cfg(test)]

@@ -66,6 +66,21 @@ html, body {
   font-family: ui-monospace, monospace; white-space: nowrap;
 }
 .tag-astra { color: var(--accent-hi); border-color: rgba(6,182,212,0.4); background: rgba(6,182,212,0.1); }
+.tag-code-ok { color: #86efac; border-color: rgba(34,197,94,0.4); background: rgba(34,197,94,0.12); }
+
+.code-truth-bar {
+  padding: 8px; border-bottom: 1px solid var(--border); background: var(--bg-elev);
+  display: flex; flex-direction: column; gap: 6px; flex-shrink: 0;
+}
+.code-editor {
+  flex: 1; width: 100%; border: none; resize: none; padding: 8px;
+  background: var(--bg-cinema); color: #dbeafe; font-size: 12px; line-height: 1.45;
+  outline: none;
+}
+.code-truth-actions {
+  padding: 8px; border-top: 1px solid var(--border); background: var(--bg-elev);
+  display: flex; gap: 6px; flex-shrink: 0;
+}
 
 .nle-status-pill {
   display: inline-flex; align-items: center; gap: 6px;

@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::media::detect_nvenc;
+use crate::media::{SceneAnalysis, analyze_mp4_structure, detect_nvenc};
 use crate::project::{
     AssetRecord, ContextProject, DirectorMessage, EditAnchor, ProductionProject, ProjectStore,
     VersionRecord,
@@ -26,9 +26,10 @@ pub struct JobStep {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobRecord {
     pub id: String,
+    pub kind: String, // "recover_code" | "director_edit"
     pub project_id: String,
     pub base_version: u32,
-    pub target_version: u32,
+    pub target_version: Option<u32>,
     pub backend: String,
     pub model: String,
     pub reasoning_effort: String,
@@ -40,6 +41,7 @@ pub struct JobRecord {
     pub steps: Vec<JobStep>,
     pub reply: String,
     pub error: String,
+    pub git_commit: String,
     pub created_at: String,
     pub elapsed_ms: u64,
 }
@@ -55,9 +57,17 @@ pub struct DirectorEditRequest {
     pub base_version: u32,
     pub prompt: String,
     pub anchor: EditAnchor,
-    /// Must be "high" or "xhigh" (defaults to config's reasoning_effort, always >= high)
+    /// Must be "high" or "xhigh"
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RecoverCodeRequest {
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub hint: String,
 }
 
 pub struct JobManager {
@@ -108,6 +118,269 @@ impl JobManager {
         }
     }
 
+    /// Reverse-recovers a raw MP4 into Code-as-Truth (`code/scene.json` + `code/pipeline.py`)
+    /// using structural ffmpeg analysis + Astra (>= high) visual & codebase inspection.
+    pub async fn start_recover_code(
+        self: Arc<Self>,
+        cfg: AppConfig,
+        store: Arc<ProjectStore>,
+        project_id: String,
+        req: RecoverCodeRequest,
+    ) -> Result<JobRecord> {
+        let proj = store.load(&project_id)?;
+        let effort_raw = req
+            .reasoning_effort
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&cfg.reasoning_effort);
+        let effort = AppConfig::validate_effort(effort_raw)?;
+
+        let id = {
+            let mut s = self.seq.write().await;
+            let cur = *s;
+            *s += 1;
+            format!("RECOVER-{cur}")
+        };
+
+        let prompt_label = if req.hint.trim().is_empty() {
+            "从纯 MP4 逆向恢复 Code-as-Truth (scene.json + pipeline.py)".to_string()
+        } else {
+            format!("从 MP4 逆向恢复 Code-as-Truth：{}", req.hint.trim())
+        };
+
+        let rec = JobRecord {
+            id: id.clone(),
+            kind: "recover_code".to_string(),
+            project_id: project_id.clone(),
+            base_version: 0,
+            target_version: None,
+            backend: cfg.agent_backend.clone(),
+            model: cfg.model.clone(),
+            reasoning_effort: effort.clone(),
+            prompt: prompt_label.clone(),
+            anchor_summary: format!("MP4 → code/ ({} · {effort})", cfg.model),
+            status: "running".to_string(),
+            light: "blue".to_string(),
+            current_step: "探测 MP4 场景切点、静音区间并提取关键帧".to_string(),
+            steps: vec![JobStep {
+                ts: Utc::now().format("%H:%M:%S").to_string(),
+                light: "blue".to_string(),
+                label: "启动 MP4 → Code 逆向恢复".to_string(),
+                detail: format!("{} ({effort})", cfg.model),
+            }],
+            reply: String::new(),
+            error: String::new(),
+            git_commit: String::new(),
+            created_at: Utc::now().to_rfc3339(),
+            elapsed_ms: 0,
+        };
+
+        {
+            let mut jobs = self.jobs.write().await;
+            jobs.insert(0, rec.clone());
+        }
+        let _ = self.events.send(StudioEvent {
+            kind: "job_update".to_string(),
+            payload: serde_json::to_value(&rec).unwrap_or_default(),
+        });
+
+        let this = self.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let res = this
+                .execute_recover_code(&id, &cfg, &store, &proj, &effort, &req.hint)
+                .await;
+            let elapsed = started.elapsed().as_millis() as u64;
+            match res {
+                Ok((reply, sha)) => {
+                    let _ = store.append_message(
+                        &project_id,
+                        DirectorMessage {
+                            id: format!("msg_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+                            role: "system".to_string(),
+                            text: reply.clone(),
+                            anchor_summary: format!("Code-as-Truth 已恢复 · #{sha}"),
+                            version: None,
+                            git_commit: sha.clone(),
+                            reasoning_effort: effort.clone(),
+                            elapsed_ms: elapsed,
+                            created_at: Utc::now().to_rfc3339(),
+                        },
+                    );
+                    {
+                        let mut jobs = this.jobs.write().await;
+                        if let Some(j) = jobs.iter_mut().find(|x| x.id == id) {
+                            j.status = "done".to_string();
+                            j.light = "green".to_string();
+                            j.current_step = format!("已恢复 code/ 并提交 #{sha}");
+                            j.reply = reply;
+                            j.git_commit = sha.clone();
+                            j.elapsed_ms = elapsed;
+                            j.steps.push(JobStep {
+                                ts: Utc::now().format("%H:%M:%S").to_string(),
+                                light: "green".to_string(),
+                                label: "Code-as-Truth 恢复并自检通过".to_string(),
+                                detail: format!("git #{sha} · code/scene.json + code/pipeline.py"),
+                            });
+                            let snap = j.clone();
+                            drop(jobs);
+                            let _ = this.events.send(StudioEvent {
+                                kind: "job_update".to_string(),
+                                payload: serde_json::to_value(snap).unwrap_or_default(),
+                            });
+                        }
+                    }
+                    let _ = this.events.send(StudioEvent {
+                        kind: "code_recovered".to_string(),
+                        payload: serde_json::json!({
+                            "project_id": project_id,
+                            "git_commit": sha,
+                        }),
+                    });
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    let mut jobs = this.jobs.write().await;
+                    if let Some(j) = jobs.iter_mut().find(|x| x.id == id) {
+                        j.status = "error".to_string();
+                        j.light = "red".to_string();
+                        j.current_step = "逆向恢复失败".to_string();
+                        j.error = msg.clone();
+                        j.elapsed_ms = elapsed;
+                        j.steps.push(JobStep {
+                            ts: Utc::now().format("%H:%M:%S").to_string(),
+                            light: "red".to_string(),
+                            label: "失败".to_string(),
+                            detail: msg,
+                        });
+                        let snap = j.clone();
+                        drop(jobs);
+                        let _ = this.events.send(StudioEvent {
+                            kind: "job_update".to_string(),
+                            payload: serde_json::to_value(snap).unwrap_or_default(),
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(rec)
+    }
+
+    async fn execute_recover_code(
+        &self,
+        job_id: &str,
+        cfg: &AppConfig,
+        store: &ProjectStore,
+        proj: &ProductionProject,
+        effort: &str,
+        hint: &str,
+    ) -> Result<(String, String)> {
+        let source_mp4 = store.source_mp4_path(&proj.id)?;
+        let analysis_dir = store.analysis_dir(&proj.id)?;
+        let code_dir = store.code_dir(&proj.id)?;
+        fs::create_dir_all(&code_dir)?;
+        fs::create_dir_all(&analysis_dir)?;
+
+        let analysis = analyze_mp4_structure(
+            &cfg.ffmpeg_bin,
+            &cfg.ffprobe_bin,
+            &source_mp4,
+            &analysis_dir,
+        )
+        .await?;
+
+        let has_nvenc = cfg.prefer_nvenc && detect_nvenc(&cfg.ffmpeg_bin).await;
+        self.push_step(
+            job_id,
+            "amber",
+            &format!(
+                "已提取 {} 帧关键帧，交由 Astra ({effort}) 逆向建模 Code",
+                analysis.keyframes.len()
+            ),
+            &format!(
+                "检测到 {} 个场景切点 · {} 关联工程",
+                analysis.scene_cuts_sec.len(),
+                proj.context_projects.len()
+            ),
+        )
+        .await;
+
+        let prompt = build_recover_code_prompt(
+            cfg,
+            proj,
+            &source_mp4,
+            &store.assets_dir(&proj.id)?,
+            &code_dir,
+            &analysis_dir,
+            &analysis,
+            has_nvenc,
+            hint,
+        );
+
+        let reply = self
+            .dispatch_to_agent(
+                cfg,
+                store,
+                proj,
+                effort,
+                &code_dir,
+                &prompt,
+                "逆向恢复 Code-as-Truth",
+            )
+            .await?;
+
+        let pipeline_py = code_dir.join("pipeline.py");
+        let scene_json = code_dir.join("scene.json");
+        if !pipeline_py.is_file() || !scene_json.is_file() {
+            bail!(
+                "Code recovery incomplete: expected both {} and {}",
+                scene_json.display(),
+                pipeline_py.display()
+            );
+        }
+
+        // Syntax-verify pipeline.py cleanly (fail-fast)
+        self.push_step(
+            job_id,
+            "blue",
+            "正在校验 code/pipeline.py 语法与 scene.json 结构并提交 Git",
+            &code_dir.to_string_lossy(),
+        )
+        .await;
+
+        let py_chk = Command::new("python3")
+            .args(["-m", "py_compile"])
+            .arg(&pipeline_py)
+            .output()
+            .await?;
+        if !py_chk.status.success() {
+            bail!(
+                "Recovered code/pipeline.py failed syntax check: {}",
+                String::from_utf8_lossy(&py_chk.stderr).trim()
+            );
+        }
+        let scene_raw = fs::read_to_string(&scene_json)?;
+        let _: serde_json::Value = serde_json::from_str(&scene_raw)
+            .context("Recovered code/scene.json is invalid JSON")?;
+
+        let sha = store
+            .commit_code_truth(&proj.id, "chore: recover code-as-truth from source MP4")
+            .await?;
+
+        let mut updated = store.load(&proj.id)?;
+        updated.code_ready = true;
+        updated.code_summary = reply.chars().take(600).collect();
+        updated.updated_at = Utc::now().to_rfc3339();
+        store.save(&updated)?;
+
+        Ok((reply, sha))
+    }
+
+    /// Executes a Code-as-Truth surgical edit:
+    /// Mutates `code/scene.json` & `code/pipeline.py` (auto-recovering from MP4 first if needed!),
+    /// compiles `v(N)/render.mp4` in ONE clean pass from immutable `source.mp4` + `assets/`,
+    /// and commits the exact code diff to Git.
     pub async fn start_director_edit(
         self: Arc<Self>,
         cfg: AppConfig,
@@ -150,29 +423,11 @@ impl JobManager {
                 format!(" · 框选 {}×{}@({},{})", px.w, px.h, px.x, px.y)
             })
             .unwrap_or_default();
-        let ctx_str = if proj.context_projects.is_empty() {
-            String::new()
-        } else {
-            format!(" · {} 关联工程", proj.context_projects.len())
-        };
-        let asset_str = if proj.assets.is_empty() {
-            String::new()
-        } else {
-            format!(" · {} 素材", proj.assets.len())
-        };
         let anchor_summary = format!(
-            "v{} → v{} · {:.2}s–{:.2}s ({}){}{}{}",
-            req.base_version,
-            target_version,
-            req.anchor.start_sec,
-            req.anchor.end_sec,
-            req.anchor.scope,
-            box_str,
-            asset_str,
-            ctx_str
+            "Code → v{} · {:.2}s–{:.2}s ({}){}",
+            target_version, req.anchor.start_sec, req.anchor.end_sec, req.anchor.scope, box_str
         );
 
-        // Persist user's director prompt + timeline state immediately inside production.json
         let _ = store.save_timeline_state(
             &project_id,
             req.anchor.markers.clone(),
@@ -186,18 +441,19 @@ impl JobManager {
                 text: req.prompt.clone(),
                 anchor_summary: anchor_summary.clone(),
                 version: Some(req.base_version),
+                git_commit: String::new(),
                 reasoning_effort: effort.clone(),
                 elapsed_ms: 0,
                 created_at: Utc::now().to_rfc3339(),
             },
         );
 
-        let now = Utc::now().to_rfc3339();
         let rec = JobRecord {
             id: id.clone(),
+            kind: "director_edit".to_string(),
             project_id: project_id.clone(),
             base_version: req.base_version,
-            target_version,
+            target_version: Some(target_version),
             backend: backend.clone(),
             model: model.clone(),
             reasoning_effort: effort.clone(),
@@ -205,16 +461,21 @@ impl JobManager {
             anchor_summary: anchor_summary.clone(),
             status: "running".to_string(),
             light: "blue".to_string(),
-            current_step: format!("准备持久工程上下文 ({model} · {effort})"),
+            current_step: if proj.code_ready {
+                format!("准备基于 code/ 增量修改 ({model} · {effort})")
+            } else {
+                format!("首次从 MP4 恢复 Code 并执行修改 ({model} · {effort})")
+            },
             steps: vec![JobStep {
                 ts: Utc::now().format("%H:%M:%S").to_string(),
                 light: "blue".to_string(),
-                label: "已进入剪辑队列".to_string(),
+                label: "已受理 Code-as-Truth 剪辑任务".to_string(),
                 detail: format!("{backend} / {model} (reasoningEffort={effort})"),
             }],
             reply: String::new(),
             error: String::new(),
-            created_at: now,
+            git_commit: String::new(),
+            created_at: Utc::now().to_rfc3339(),
             elapsed_ms: 0,
         };
 
@@ -231,15 +492,13 @@ impl JobManager {
         tokio::spawn(async move {
             let started = Instant::now();
             let res = this
-                .execute_director_job(
+                .execute_director_edit(
                     &id,
                     &cfg,
                     &store,
                     &project_id,
                     &base,
                     target_version,
-                    &backend,
-                    &model,
                     &effort,
                     &req,
                 )
@@ -254,8 +513,12 @@ impl JobManager {
                             id: format!("msg_{}", &uuid::Uuid::new_v4().to_string()[..8]),
                             role: "director".to_string(),
                             text: reply.clone(),
-                            anchor_summary: format!("v{} · {}", ver_rec.version, ver_rec.label),
+                            anchor_summary: format!(
+                                "v{} · #{} · {}",
+                                ver_rec.version, ver_rec.git_commit, ver_rec.label
+                            ),
                             version: Some(ver_rec.version),
+                            git_commit: ver_rec.git_commit.clone(),
                             reasoning_effort: effort.clone(),
                             elapsed_ms: elapsed,
                             created_at: Utc::now().to_rfc3339(),
@@ -266,20 +529,24 @@ impl JobManager {
                         if let Some(j) = jobs.iter_mut().find(|x| x.id == id) {
                             j.status = "done".to_string();
                             j.light = "green".to_string();
-                            j.current_step = format!("v{} 渲染并验尸通过", ver_rec.version);
+                            j.current_step = format!(
+                                "v{} 已从 Code 单次编译上线 (#{})",
+                                ver_rec.version, ver_rec.git_commit
+                            );
                             j.reply = reply;
+                            j.git_commit = ver_rec.git_commit.clone();
                             j.elapsed_ms = elapsed;
                             j.steps.push(JobStep {
                                 ts: Utc::now().format("%H:%M:%S").to_string(),
                                 light: "green".to_string(),
-                                label: "ffprobe 验尸通过 · 新版本已落盘".to_string(),
+                                label: "Code 提交 + ffprobe 验尸通过".to_string(),
                                 detail: format!(
-                                    "{:.2}s · {}×{} · {:.2} MB · faststart={}",
+                                    "git #{} · {:.2}s · {}×{} · {:.2} MB",
+                                    ver_rec.git_commit,
                                     ver_rec.metadata.duration_sec,
                                     ver_rec.metadata.width,
                                     ver_rec.metadata.height,
-                                    ver_rec.metadata.size_bytes as f64 / 1_048_576.0,
-                                    ver_rec.metadata.faststart_ok
+                                    ver_rec.metadata.size_bytes as f64 / 1_048_576.0
                                 ),
                             });
                             let snap = j.clone();
@@ -308,6 +575,7 @@ impl JobManager {
                             text: msg.clone(),
                             anchor_summary: anchor_summary.clone(),
                             version: None,
+                            git_commit: String::new(),
                             reasoning_effort: effort.clone(),
                             elapsed_ms: elapsed,
                             created_at: Utc::now().to_rfc3339(),
@@ -323,7 +591,7 @@ impl JobManager {
                         j.steps.push(JobStep {
                             ts: Utc::now().format("%H:%M:%S").to_string(),
                             light: "red".to_string(),
-                            label: "剪辑失败".to_string(),
+                            label: "失败".to_string(),
                             detail: msg,
                         });
                         let snap = j.clone();
@@ -341,7 +609,7 @@ impl JobManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn execute_director_job(
+    async fn execute_director_edit(
         &self,
         job_id: &str,
         cfg: &AppConfig,
@@ -349,19 +617,45 @@ impl JobManager {
         project_id: &str,
         base: &VersionRecord,
         target_version: u32,
-        backend: &str,
-        model: &str,
         effort: &str,
         req: &DirectorEditRequest,
     ) -> Result<(String, VersionRecord)> {
         let started = Instant::now();
         let proj = store.load(project_id)?;
-        let input_mp4 = store.version_video_path(&proj.id, base.version)?;
+        let source_mp4 = store.source_mp4_path(&proj.id)?;
+        let code_dir = store.code_dir(&proj.id)?;
+        let analysis_dir = store.analysis_dir(&proj.id)?;
         let out_dir = store.version_dir(&proj.id, target_version)?;
+        fs::create_dir_all(&code_dir)?;
+        fs::create_dir_all(&analysis_dir)?;
         fs::create_dir_all(&out_dir)?;
+
         let out_mp4 = out_dir.join("render.mp4");
-        let out_script = out_dir.join("cut.sh");
         let out_storyboard = out_dir.join("storyboard.png");
+
+        // Auto-extract structural analysis if code/ isn't recovered yet
+        let analysis_opt = if !proj.code_ready && !analysis_dir.join("probe_report.json").is_file()
+        {
+            self.push_step(
+                job_id,
+                "blue",
+                "检测到纯 MP4 尚未恢复为 Code，先提取关键帧与场景结构",
+                &analysis_dir.to_string_lossy(),
+            )
+            .await;
+            analyze_mp4_structure(
+                &cfg.ffmpeg_bin,
+                &cfg.ffprobe_bin,
+                &source_mp4,
+                &analysis_dir,
+            )
+            .await
+            .ok()
+        } else {
+            fs::read_to_string(analysis_dir.join("probe_report.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<SceneAnalysis>(&s).ok())
+        };
 
         let has_nvenc = cfg.prefer_nvenc && detect_nvenc(&cfg.ffmpeg_bin).await;
         let assets_dir = store.assets_dir(&proj.id)?;
@@ -377,7 +671,6 @@ impl JobManager {
                 (a, p, pinned)
             })
             .collect();
-
         let all_contexts: Vec<(&ContextProject, bool)> = proj
             .context_projects
             .iter()
@@ -387,13 +680,16 @@ impl JobManager {
             })
             .collect();
 
-        let surgical_prompt = build_director_prompt(
+        let prompt = build_code_truth_edit_prompt(
             cfg,
             &proj,
-            &input_mp4,
+            &source_mp4,
+            &assets_dir,
+            &code_dir,
+            &analysis_dir,
+            analysis_opt.as_ref(),
             base,
             &out_mp4,
-            &out_script,
             &out_storyboard,
             has_nvenc,
             &req.anchor,
@@ -405,41 +701,63 @@ impl JobManager {
         self.push_step(
             job_id,
             "amber",
-            &format!("已派发至 {backend} ({model} · reasoningEffort={effort})"),
+            &format!("已派发 Astra ({effort}) 修改 code/ 并从母片单次编译 v{target_version}"),
             &format!(
-                "{:.2}s–{:.2}s ({}) · {} 素材 · {} 关联工程",
-                req.anchor.start_sec,
-                req.anchor.end_sec,
-                req.anchor.scope,
-                all_assets.len(),
-                all_contexts.len()
+                "{:.2}s–{:.2}s ({}) · code_ready={}",
+                req.anchor.start_sec, req.anchor.end_sec, req.anchor.scope, proj.code_ready
             ),
         )
         .await;
 
-        let reply = match backend {
-            "t3" => {
-                self.dispatch_via_t3(
-                    cfg,
-                    store,
-                    &proj,
-                    model,
-                    effort,
-                    &surgical_prompt,
-                    &req.prompt,
-                )
-                .await?
+        let reply = self
+            .dispatch_to_agent(cfg, store, &proj, effort, &code_dir, &prompt, &req.prompt)
+            .await?;
+
+        // Fail-Closed Code-as-Truth verification: pipeline.py & scene.json MUST exist
+        let pipeline_py = code_dir.join("pipeline.py");
+        let scene_json = code_dir.join("scene.json");
+        if !pipeline_py.is_file() || !scene_json.is_file() {
+            bail!(
+                "Code-as-Truth invariant violated: agent did not produce code/pipeline.py and code/scene.json"
+            );
+        }
+
+        // If the agent updated code/ but didn't write out_mp4 yet, run pipeline.py deterministically
+        if !out_mp4.is_file() {
+            self.push_step(
+                job_id,
+                "blue",
+                "执行 code/pipeline.py 单次编译渲染",
+                &out_mp4.to_string_lossy(),
+            )
+            .await;
+            let run = Command::new("python3")
+                .current_dir(&code_dir)
+                .arg(&pipeline_py)
+                .arg("--source")
+                .arg(&source_mp4)
+                .arg("--assets")
+                .arg(&assets_dir)
+                .arg("--scene")
+                .arg(&scene_json)
+                .arg("--out")
+                .arg(&out_mp4)
+                .arg("--storyboard")
+                .arg(&out_storyboard)
+                .output()
+                .await?;
+            if !run.status.success() {
+                bail!(
+                    "code/pipeline.py render failed: {}",
+                    String::from_utf8_lossy(&run.stderr).trim()
+                );
             }
-            "codex" => {
-                dispatch_via_codex(cfg, &proj, model, effort, &out_dir, &surgical_prompt).await?
-            }
-            other => bail!("Unsupported agent backend: {other} (supported: t3, codex)"),
-        };
+        }
 
         self.push_step(
             job_id,
             "blue",
-            "正在独立 ffprobe 验尸并刷新多轨时间轴胶片条",
+            "正在提交 Git 代码真相、ffprobe 验尸并生成时间轴胶片条",
             &out_mp4.to_string_lossy(),
         )
         .await;
@@ -451,17 +769,23 @@ impl JobManager {
             format!("v{target_version} · {}", req.prompt)
         };
 
+        let sha = store
+            .commit_code_truth(&proj.id, &format!("v{target_version}: {}", req.prompt))
+            .await
+            .unwrap_or_default();
+
         let ver = store
             .finalize_new_version(
                 cfg,
                 &proj.id,
                 target_version,
                 base.version,
-                &format!("{backend}:{model}"),
+                &format!("{}:{}", cfg.agent_backend, cfg.model),
                 effort,
                 short_label,
                 req.prompt.clone(),
                 Some(req.anchor.clone()),
+                sha,
                 started.elapsed().as_millis() as u64,
             )
             .await?;
@@ -470,170 +794,248 @@ impl JobManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn dispatch_via_t3(
+    async fn dispatch_to_agent(
         &self,
         cfg: &AppConfig,
         store: &ProjectStore,
         proj: &ProductionProject,
-        model: &str,
         effort: &str,
-        surgical_prompt: &str,
-        raw_user_prompt: &str,
+        work_dir: &Path,
+        prompt: &str,
+        title_hint: &str,
     ) -> Result<String> {
-        let project_root = store.project_dir(&proj.id)?;
-
-        // Register persistent production in T3 Code and mount ALL linked context projects via --track
-        let mut add_cmd = Command::new(&cfg.t3_bin);
-        add_cmd.args([
-            "project",
-            "add",
-            "--title",
-            &format!("Video: {}", proj.title),
-        ]);
-        for ctx in &proj.context_projects {
-            add_cmd.args(["--track", &ctx.path]);
-        }
-        add_cmd
-            .arg(&project_root)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let _ = add_cmd.status().await;
-
-        let effort_opt = format!("reasoningEffort={effort}");
-
-        let out = if proj.t3_thread_id.trim().is_empty() {
-            let short_title: String = raw_user_prompt.chars().take(36).collect();
-            Command::new(&cfg.t3_bin)
-                .args([
-                    "thread",
-                    "start",
+        match cfg.agent_backend.as_str() {
+            "t3" => {
+                let project_root = store.project_dir(&proj.id)?;
+                let mut add_cmd = Command::new(&cfg.t3_bin);
+                add_cmd.args([
+                    "project",
+                    "add",
                     "--title",
-                    &format!("{} · {short_title}", proj.title),
-                    "--provider",
-                    &cfg.t3_provider,
-                    "--model",
-                    model,
-                    "--option",
-                    &effort_opt,
-                    "--wait",
-                    "--json",
-                ])
-                .arg(&project_root)
-                .arg(surgical_prompt)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .await
-                .with_context(|| format!("Failed to invoke t3 CLI ({})", cfg.t3_bin))?
-        } else {
-            // Enforce >= high reasoningEffort on existing persistent thread before sending
-            let _ = Command::new(&cfg.t3_bin)
-                .args([
-                    "thread",
-                    "configure",
-                    &proj.t3_thread_id,
-                    "--provider",
-                    &cfg.t3_provider,
-                    "--model",
-                    model,
-                    "--option",
-                    &effort_opt,
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+                    &format!("Video: {}", proj.title),
+                ]);
+                for ctx in &proj.context_projects {
+                    add_cmd.args(["--track", &ctx.path]);
+                }
+                add_cmd
+                    .arg(&project_root)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let _ = add_cmd.status().await;
 
-            Command::new(&cfg.t3_bin)
-                .args([
-                    "thread",
-                    "send",
-                    "--wait",
-                    "--json",
-                    &proj.t3_thread_id,
-                    surgical_prompt,
-                ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .await
-                .with_context(|| format!("Failed to invoke t3 thread send ({})", cfg.t3_bin))?
-        };
+                let effort_opt = format!("reasoningEffort={effort}");
+                let latest_proj = store.load(&proj.id)?;
+                let out = if latest_proj.t3_thread_id.trim().is_empty() {
+                    let short_title: String = title_hint.chars().take(36).collect();
+                    Command::new(&cfg.t3_bin)
+                        .args([
+                            "thread",
+                            "start",
+                            "--title",
+                            &format!("{} · {short_title}", proj.title),
+                            "--provider",
+                            &cfg.t3_provider,
+                            "--model",
+                            &cfg.model,
+                            "--option",
+                            &effort_opt,
+                            "--wait",
+                            "--json",
+                        ])
+                        .arg(&project_root)
+                        .arg(prompt)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .output()
+                        .await
+                        .with_context(|| format!("Failed to invoke t3 CLI ({})", cfg.t3_bin))?
+                } else {
+                    let _ = Command::new(&cfg.t3_bin)
+                        .args([
+                            "thread",
+                            "configure",
+                            &latest_proj.t3_thread_id,
+                            "--provider",
+                            &cfg.t3_provider,
+                            "--model",
+                            &cfg.model,
+                            "--option",
+                            &effort_opt,
+                        ])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await;
 
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            bail!(
-                "t3 thread execution failed (code {:?}): {} {}",
-                out.status.code(),
-                stderr.trim(),
-                stdout.trim()
-            );
+                    Command::new(&cfg.t3_bin)
+                        .args([
+                            "thread",
+                            "send",
+                            "--wait",
+                            "--json",
+                            &latest_proj.t3_thread_id,
+                            prompt,
+                        ])
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .output()
+                        .await
+                        .with_context(|| {
+                            format!("Failed to invoke t3 thread send ({})", cfg.t3_bin)
+                        })?
+                };
+
+                if !out.status.success() {
+                    bail!(
+                        "t3 failed (code {:?}): {} {}",
+                        out.status.code(),
+                        String::from_utf8_lossy(&out.stderr).trim(),
+                        String::from_utf8_lossy(&out.stdout).trim()
+                    );
+                }
+                let val: serde_json::Value =
+                    serde_json::from_slice(&out.stdout).unwrap_or_else(|_| serde_json::json!({}));
+                if let Some(tid) = val.get("threadId").and_then(|v| v.as_str())
+                    && !tid.is_empty()
+                    && latest_proj.t3_thread_id.is_empty()
+                    && let Ok(mut p) = store.load(&proj.id)
+                {
+                    p.t3_thread_id = tid.to_string();
+                    let _ = store.save(&p);
+                }
+                Ok(val
+                    .get("reply")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| String::from_utf8_lossy(&out.stdout).to_string()))
+            }
+            "codex" => {
+                let mut cmd = Command::new(&cfg.codex_bin);
+                cmd.arg("exec")
+                    .arg("--full-auto")
+                    .arg("-C")
+                    .arg(work_dir)
+                    .arg("-m")
+                    .arg(&cfg.model)
+                    .arg("-c")
+                    .arg(format!("model_reasoning_effort=\"{effort}\""));
+                for ctx in &proj.context_projects {
+                    cmd.arg("--add-dir").arg(&ctx.path);
+                }
+                cmd.arg(prompt);
+                let out = cmd
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
+                    .await
+                    .with_context(|| format!("Failed to invoke codex CLI ({})", cfg.codex_bin))?;
+                if !out.status.success() {
+                    bail!(
+                        "codex exec failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).to_string())
+            }
+            other => bail!("Unsupported agent backend: {other}"),
         }
-
-        let val: serde_json::Value =
-            serde_json::from_slice(&out.stdout).unwrap_or_else(|_| serde_json::json!({}));
-        if let Some(tid) = val.get("threadId").and_then(|v| v.as_str())
-            && !tid.is_empty()
-            && proj.t3_thread_id.is_empty()
-            && let Ok(mut p) = store.load(&proj.id)
-        {
-            p.t3_thread_id = tid.to_string();
-            let _ = store.save(&p);
-        }
-        let reply = val
-            .get("reply")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| String::from_utf8_lossy(&out.stdout).to_string());
-        Ok(reply)
     }
-}
-
-async fn dispatch_via_codex(
-    cfg: &AppConfig,
-    proj: &ProductionProject,
-    model: &str,
-    effort: &str,
-    work_dir: &Path,
-    prompt: &str,
-) -> Result<String> {
-    let mut cmd = Command::new(&cfg.codex_bin);
-    cmd.arg("exec")
-        .arg("--full-auto")
-        .arg("-C")
-        .arg(work_dir)
-        .arg("-m")
-        .arg(model)
-        .arg("-c")
-        .arg(format!("model_reasoning_effort=\"{effort}\""));
-    for ctx in &proj.context_projects {
-        cmd.arg("--add-dir").arg(&ctx.path);
-    }
-    cmd.arg(prompt);
-    let out = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .with_context(|| format!("Failed to invoke codex CLI ({})", cfg.codex_bin))?;
-    if !out.status.success() {
-        bail!(
-            "codex exec failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_director_prompt(
+fn build_recover_code_prompt(
     cfg: &AppConfig,
     proj: &ProductionProject,
-    input_mp4: &Path,
+    source_mp4: &Path,
+    assets_dir: &Path,
+    code_dir: &Path,
+    analysis_dir: &Path,
+    analysis: &SceneAnalysis,
+    has_nvenc: bool,
+    hint: &str,
+) -> String {
+    let m = &analysis.metadata;
+    let kf_lines: String = analysis
+        .keyframes
+        .iter()
+        .map(|k| format!("  - `{:.2}s` ({}): `{}`\n", k.time_sec, k.reason, k.path))
+        .collect();
+    let ctx_lines: String = if proj.context_projects.is_empty() {
+        "（暂无挂载外部参考工程）\n".to_string()
+    } else {
+        proj.context_projects
+            .iter()
+            .map(|c| format!("  - `@{}`: `{}` ({})\n", c.label, c.path, c.note))
+            .collect()
+    };
+    let enc = if has_nvenc {
+        "优先 h264_nvenc（失败回退 libx264）"
+    } else {
+        "libx264 -preset fast -crf 20"
+    };
+    let font = if cfg.font_path.is_empty() {
+        "自动探测系统 CJK 字体".to_string()
+    } else {
+        cfg.font_path.clone()
+    };
+
+    format!(
+        "你是 Video Studio 的 **Code-as-Truth 逆向重建引擎**。当前用户仅导入了一个原始视频 MP4，你需要借助视觉关键帧、探测报告与关联工程，将其逆向恢复为可编辑、可 Git 版本化、可单次确定性重编译的声明式视频代码工程。\n\n\
+        ## 输入资产\n\
+        - **不可变母片 `source.mp4`**: `{}` ({}×{}, {:.2} fps, {:.3}s, {}, audio={})\n\
+        - **持久化素材库目录**: `{}`\n\
+        - **探测报告 JSON**: `{}`\n\
+        - **提取的视觉关键帧（请主动查看分析画面布局、HUD 区域、场景节奏与已有文字）**:\n{kf_lines}\
+        - **已挂载关联参考工程（若视频由其代码/实验生成，请主动关联真实术语与参数）**:\n{ctx_lines}\
+        {}\n\
+        ## 必须在 `{}` 下生成的 Code-as-Truth 文件\n\
+        1. **`code/scene.json`**：结构化声明式时间线真相，至少包含：\n\
+           - `meta`: 源片参数、识别出的画面主体/布局分区（如 HUD 区域归一化坐标 `detected_regions`）、关联工程来源说明；\n\
+           - `segments`: 按时间切分的片段表（`id`, `start`, `end`, `speed`, `keep`, `description`），默认完整保留原片；\n\
+           - `overlays`: 可编辑叠加层列表（标题条、字幕、水印、局部打码、放大特写，默认空或标注检测到的旧 HUD 遮罩模板）；\n\
+           - `audio_tracks`: 音轨与混音配置；\n\
+           - `encoding`: 编码预设（`{enc}`, `pix_fmt=yuv420p`, `faststart=true`, `font_path=\"{font}\"`）。\n\
+        2. **`code/pipeline.py`**：清晰、模块化的 Python 3 单次渲染编译器，**严格遵守以下 CLI 契约**：\n\
+           ```bash\n\
+           python3 code/pipeline.py --source <source.mp4> --assets <assets_dir> --scene <scene.json> --out <render.mp4> [--storyboard <storyboard.png>]\n\
+           ```\n\
+           - **永远从 `--source` 不可变母片单次编译**（零多代有损压制！）；\n\
+           - 读取 `--scene` 的 `segments`、`overlays`、`audio_tracks` 与 `encoding`，自动构造 FFmpeg `filter_complex` 并支持 NVENC 优先 + libx264 回退 + `yuv420p` + `-movflags +faststart`；\n\
+           - 支持常见声明式操作（时间段裁剪/变速拼接、顶部/底部/框选区不透明底条+CJK 文字、局部打码、空间裁切/放大、图片水印、音频混音、淡入淡出），确保后续修改只改 `scene.json` 或小幅扩展 `pipeline.py` 即可重出片。\n\
+        3. 请用 `python3 -m py_compile` 检查语法并做一次 `--help` 或快速验证，最后用简洁中文总结你从 MP4 画面里逆向识别出的场景结构、HUD 分区和代码用法。",
+        source_mp4.display(),
+        m.width,
+        m.height,
+        m.fps,
+        m.duration_sec,
+        m.codec,
+        if m.has_audio {
+            m.audio_codec.as_str()
+        } else {
+            "none"
+        },
+        assets_dir.display(),
+        analysis_dir.join("probe_report.json").display(),
+        if hint.trim().is_empty() {
+            String::new()
+        } else {
+            format!("- **用户补充提示**: {}\n", hint.trim())
+        },
+        code_dir.display()
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_code_truth_edit_prompt(
+    cfg: &AppConfig,
+    proj: &ProductionProject,
+    source_mp4: &Path,
+    assets_dir: &Path,
+    code_dir: &Path,
+    analysis_dir: &Path,
+    analysis: Option<&SceneAnalysis>,
     base: &VersionRecord,
     out_mp4: &Path,
-    out_script: &Path,
     out_storyboard: &Path,
     has_nvenc: bool,
     anchor: &EditAnchor,
@@ -644,11 +1046,11 @@ fn build_director_prompt(
     let m = &base.metadata;
     let scope_desc = match anchor.scope.as_str() {
         "extract_selected" => {
-            "仅提取并处理选定区间 [start_sec, end_sec] 作为成片输出（裁去区间外画面）。"
+            "仅提取并输出选定区间 [start_sec, end_sec]（在 scene.json 的 segments 中体现）。"
         }
-        "full_video" => "对整条视频应用修改，并参考选定区间作为重点时间段。",
+        "full_video" => "对整条视频生效，选定区间作为重点参考段。",
         _ => {
-            "手术刀式局部编辑（splice_selected）：仅在 [start_sec, end_sec] 选定区间内施加修改，区间前 [0, start_sec] 与区间后 [end_sec, end] 必须无缝拼回完整视频，禁止改动未选中区间！"
+            "手术刀式局部编辑（splice_selected）：仅在 [start_sec, end_sec] 区间施加效果，其余区间保持母片原样并无缝拼接。"
         }
     };
 
@@ -656,17 +1058,17 @@ fn build_director_prompt(
         let b = nb.normalized();
         let px = b.to_pixels(m.width, m.height);
         format!(
-            "- **画面空间框选 (NormBox)**: 归一化 `({:.4}, {:.4}) -> ({:.4}, {:.4})`；像素矩形 `x={}, y={}, w={}, h={}`（画幅 {}×{}）\n",
+            "- **画面空间框选 (NormBox)**: 归一化 `({:.4}, {:.4}) -> ({:.4}, {:.4})`；像素 `x={}, y={}, w={}, h={}`（画幅 {}×{}）\n",
             b.x0, b.y0, b.x1, b.y1, px.x, px.y, px.w, px.h, m.width, m.height
         )
     } else {
-        "- **画面空间框选**: 未框选（作用于整幅画面）\n".to_string()
+        "- **画面空间框选**: 未框选（全画幅）\n".to_string()
     };
 
     let markers_section = if anchor.markers.is_empty() {
         String::new()
     } else {
-        let mut s = String::from("- **时间轴关键标记 (Cue Markers)**:\n");
+        let mut s = String::from("- **时间轴标记点**:\n");
         for mk in &anchor.markers {
             s.push_str(&format!("  - `{:.3}s`: {}\n", mk.time_sec, mk.label));
         }
@@ -676,7 +1078,7 @@ fn build_director_prompt(
     let assets_section = if all_assets.is_empty() {
         String::new()
     } else {
-        let mut s = String::from("## 本工程持久化素材库 (Project Media Bin)\n");
+        let mut s = String::from("## 持久化素材库 (assets/)\n");
         for (a, path, pinned) in all_assets {
             let tag = if *pinned {
                 "★本轮重点引用 "
@@ -684,15 +1086,8 @@ fn build_director_prompt(
                 ""
             };
             s.push_str(&format!(
-                "- {tag}`@{}` [`{}`] 路径: `{}`{}\n",
-                a.filename,
-                a.kind,
-                path,
-                if a.note.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", a.note)
-                }
+                "- {tag}`@{}` [`{}`] `{}`\n",
+                a.filename, a.kind, path
             ));
         }
         s.push('\n');
@@ -702,77 +1097,97 @@ fn build_director_prompt(
     let contexts_section = if all_contexts.is_empty() {
         String::new()
     } else {
-        let mut s = String::from(
-            "## 关联参考工程目录 (Linked Context Projects — 可直接读取代码、实验指标、图表与文档作为视频补充材料)\n",
-        );
+        let mut s =
+            String::from("## 关联参考工程目录 (可直接读取代码、数据、图表与文档作视频补充材料)\n");
         for (c, pinned) in all_contexts {
             let tag = if *pinned {
                 "★本轮重点引用 "
             } else {
                 ""
             };
-            s.push_str(&format!(
-                "- {tag}`@{}` 路径: `{}`{}\n",
-                c.label,
-                c.path,
-                if c.note.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", c.note)
-                }
-            ));
+            s.push_str(&format!("- {tag}`@{}` `{}` {}\n", c.label, c.path, c.note));
         }
         s.push('\n');
         s
     };
 
-    let encoder_hint = if has_nvenc {
-        "优先使用 `h264_nvenc` + `-pix_fmt yuv420p -movflags +faststart`，失败时显式回退 `libx264`"
+    let bootstrap_note = if proj.code_ready {
+        format!(
+            "## Code-as-Truth 工作方式（严格遵守）\n\
+            - 真相代码目录已就绪：`{}`（含 `scene.json` 与 `pipeline.py`）。\n\
+            - **严禁把上一版 MP4 当输入二次有损重压**！请先阅读现有 `code/scene.json` 与 `code/pipeline.py`，直接在代码层增量修改（或修改之前的叠加层/参数），然后执行 `python3 code/pipeline.py` 从不可变母片 `{}` 单次编译输出。\n",
+            code_dir.display(),
+            source_mp4.display()
+        )
     } else {
-        "使用 `libx264 -preset fast -crf 20 -pix_fmt yuv420p -movflags +faststart`"
+        let kfs = analysis
+            .map(|a| {
+                a.keyframes
+                    .iter()
+                    .map(|k| format!("`{:.2}s: {}`", k.time_sec, k.path))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        format!(
+            "## Code-as-Truth 首次冷启动（MP4 → Code + 本轮编辑一步到位）\n\
+            - 当前工程仅有纯 MP4，尚未生成 `code/`。请先参考探测报告 `{}` 与关键帧（{kfs}）将视频结构逆向建模为声明式 `code/scene.json` 与可执行 `code/pipeline.py`（必须支持 CLI 参数 `--source --assets --scene --out [--storyboard]`），同时将用户的本轮编辑需求编码进去。\n\
+            - **永远从不可变母片 `{}` 单次编译输出**，绝不做有损串行重压。\n",
+            analysis_dir.join("probe_report.json").display(),
+            source_mp4.display()
+        )
     };
 
-    let font_line = if cfg.font_path.is_empty() {
-        "使用系统可用中文字体".to_string()
+    let enc = if has_nvenc {
+        "h264_nvenc 优先（失败显式回退 libx264），强制 -pix_fmt yuv420p -movflags +faststart"
     } else {
-        format!("中文字体必须指定 `{}`", cfg.font_path)
+        "libx264 -preset fast -crf 20 -pix_fmt yuv420p -movflags +faststart"
+    };
+    let font = if cfg.font_path.is_empty() {
+        "系统可用中文字体".to_string()
+    } else {
+        cfg.font_path.clone()
     };
 
     format!(
-        "你是持续跟进视频工程「{}」的导演级 FFmpeg 精准剪辑引擎。\n\n\
-        ## 当前视频版本与精确锚点\n\
-        - **输入基线视频 (v{} · 只读，严禁原地修改)**: `{}`\n\
-        - **源视频参数**: `{width}×{height}`, `{fps:.2} fps`, 时长 `{dur:.3}s`, 编码 `{codec}/{pix_fmt}`, 音轨 `{audio}`\n\
-        - **精确时间选段**: `{start:.3}s` → `{end:.3}s`（播放头 `{play:.3}s`）\n\
-        - **选段作用范围**: {scope_desc}\n\
+        "你是视频工程「{}」的 Code-as-Truth 导演与 FFmpeg 编译器工程师。\n\n\
+        {bootstrap_note}\n\
+        ## 当前画面上下文与选段锚点\n\
+        - **不可变母片 `source.mp4`**: `{}` ({}×{}, {:.2}fps, {:.3}s, audio={})\n\
+        - **时间选段**: `{:.3}s` → `{:.3}s`（播放头 `{:.3}s`）\n\
+        - **作用范围**: {scope_desc}\n\
         {box_section}{markers_section}\n\
         {assets_section}{contexts_section}\
-        ## 用户本轮剪辑要求\n\
+        ## 用户本轮编辑指令\n\
         {user_prompt}\n\n\
         ## 交付契约 (Fail-Closed)\n\
-        1. 将完整可执行剪辑脚本写入 `{script}` 并 `chmod +x`。\n\
-        2. 执行脚本渲染新版本到 `{out_mp4}`（{encoder_hint}；{font_line}；若遮盖原片旧 HUD 标题，底条不透明度 ≥ 0.92）。\n\
-        3. 可选生成 3×2 接触表到 `{storyboard}`，并用 `ffprobe` 校验 `{out_mp4}` 完整可播。\n\
-        4. 用简洁中文汇报本轮剪辑决策、引用的素材/工程资料及成片指标。",
+        1. 更新并保持 `{}/scene.json` 与 `{}/pipeline.py` 为唯一真相（中文字体 `{font}`，遮盖旧 HUD 底条不透明度 ≥ 0.92，编码：{enc}）。\n\
+        2. 必须通过运行下面这条标准命令生成本轮交付物：\n\
+           ```bash\n\
+           python3 \"{}/pipeline.py\" --source \"{}\" --assets \"{}\" --scene \"{}/scene.json\" --out \"{}\" --storyboard \"{}\"\n\
+           ```\n\
+        3. 用 `ffprobe` 校验成片完整可播，并用简洁中文汇报代码修改点与成片参数。",
         proj.title,
-        base.version,
-        input_mp4.display(),
-        width = m.width,
-        height = m.height,
-        fps = m.fps,
-        dur = m.duration_sec,
-        codec = m.codec,
-        pix_fmt = m.pix_fmt,
-        audio = if m.has_audio {
+        source_mp4.display(),
+        m.width,
+        m.height,
+        m.fps,
+        m.duration_sec,
+        if m.has_audio {
             m.audio_codec.as_str()
         } else {
             "无"
         },
-        start = anchor.start_sec,
-        end = anchor.end_sec,
-        play = anchor.playhead_sec,
-        script = out_script.display(),
-        out_mp4 = out_mp4.display(),
-        storyboard = out_storyboard.display(),
+        anchor.start_sec,
+        anchor.end_sec,
+        anchor.playhead_sec,
+        code_dir.display(),
+        code_dir.display(),
+        code_dir.display(),
+        source_mp4.display(),
+        assets_dir.display(),
+        code_dir.display(),
+        out_mp4.display(),
+        out_storyboard.display(),
     )
 }

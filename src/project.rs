@@ -7,6 +7,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NormBox {
@@ -95,10 +97,8 @@ pub struct EditAnchor {
     pub playhead_sec: f64,
     #[serde(default)]
     pub markers: Vec<CueMarker>,
-    /// Explicitly highlighted assets for this turn (full Media Bin is always visible to Astra)
     #[serde(default)]
     pub pinned_asset_ids: Vec<String>,
-    /// Explicitly highlighted linked projects for this turn (all linked projects remain accessible)
     #[serde(default)]
     pub pinned_context_ids: Vec<String>,
 }
@@ -120,15 +120,16 @@ pub struct VersionRecord {
     pub metadata: VideoMetadata,
     pub has_storyboard: bool,
     pub has_script: bool,
+    #[serde(default)]
+    pub git_commit: String,
     pub elapsed_ms: u64,
     pub created_at: String,
 }
 
-/// Persistent conversation message stored directly inside the MP4 production bundle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectorMessage {
     pub id: String,
-    /// "user" | "director" | "error"
+    /// "user" | "director" | "system" | "error"
     pub role: String,
     pub text: String,
     #[serde(default)]
@@ -136,14 +137,16 @@ pub struct DirectorMessage {
     #[serde(default)]
     pub version: Option<u32>,
     #[serde(default)]
+    pub git_commit: String,
+    #[serde(default)]
     pub reasoning_effort: String,
     #[serde(default)]
     pub elapsed_ms: u64,
     pub created_at: String,
 }
 
-/// Persistent Production Bundle for ONE primary MP4, with Media Bin, Linked Projects,
-/// Timeline State, Non-Destructive Version Stack, and Persistent Astra Director Thread.
+/// Persistent Production Bundle for ONE primary MP4 with Code-as-Truth (`code/`),
+/// Git version history, Media Bin (`assets/`), Linked Context Projects, and Astra Thread.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProductionProject {
     pub id: String,
@@ -152,6 +155,10 @@ pub struct ProductionProject {
     pub active_version: u32,
     #[serde(default)]
     pub t3_thread_id: String,
+    #[serde(default)]
+    pub code_ready: bool,
+    #[serde(default)]
+    pub code_summary: String,
     pub versions: Vec<VersionRecord>,
     #[serde(default)]
     pub assets: Vec<AssetRecord>,
@@ -175,6 +182,7 @@ pub struct ProductionSummary {
     pub version_count: usize,
     pub asset_count: usize,
     pub context_count: usize,
+    pub code_ready: bool,
     pub duration_sec: f64,
     pub width: u32,
     pub height: u32,
@@ -210,6 +218,18 @@ impl ProjectStore {
         Ok(self.project_dir(id)?.join("assets"))
     }
 
+    pub fn code_dir(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.project_dir(id)?.join("code"))
+    }
+
+    pub fn analysis_dir(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.project_dir(id)?.join("analysis"))
+    }
+
+    pub fn source_mp4_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.version_dir(id, 0)?.join("render.mp4"))
+    }
+
     pub fn version_video_path(&self, id: &str, version: u32) -> Result<PathBuf> {
         Ok(self.version_dir(id, version)?.join("render.mp4"))
     }
@@ -240,6 +260,7 @@ impl ProjectStore {
                     version_count: proj.versions.len(),
                     asset_count: proj.assets.len(),
                     context_count: proj.context_projects.len(),
+                    code_ready: proj.code_ready,
                     duration_sec: cur.map(|v| v.metadata.duration_sec).unwrap_or(0.0),
                     width: cur.map(|v| v.metadata.width).unwrap_or(0),
                     height: cur.map(|v| v.metadata.height).unwrap_or(0),
@@ -268,6 +289,195 @@ impl ProjectStore {
         fs::write(&tmp, raw)?;
         fs::rename(&tmp, &path)?;
         Ok(())
+    }
+
+    pub async fn ensure_git_repo(&self, id: &str) -> Result<()> {
+        let dir = self.project_dir(id)?;
+        let git_dir = dir.join(".git");
+        let gi = dir.join(".gitignore");
+        if !gi.exists() {
+            fs::write(
+                &gi,
+                "versions/\nassets/\nanalysis/\nproduction.json\nproduction.json.tmp\n__pycache__/\n*.pyc\n",
+            )?;
+        }
+        if !git_dir.exists() {
+            let _ = Command::new("git")
+                .current_dir(&dir)
+                .args(["init", "-q", "-b", "main"])
+                .status()
+                .await;
+            let _ = Command::new("git")
+                .current_dir(&dir)
+                .args(["config", "user.name", "Video Studio"])
+                .status()
+                .await;
+            let _ = Command::new("git")
+                .current_dir(&dir)
+                .args(["config", "user.email", "video-studio@local"])
+                .status()
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn commit_code_truth(&self, id: &str, message: &str) -> Result<String> {
+        self.ensure_git_repo(id).await?;
+        let dir = self.project_dir(id)?;
+        let _ = Command::new("git")
+            .current_dir(&dir)
+            .args(["add", ".gitignore", "code"])
+            .status()
+            .await;
+
+        let diff_status = Command::new("git")
+            .current_dir(&dir)
+            .args(["diff", "--cached", "--quiet"])
+            .status()
+            .await;
+
+        if !matches!(diff_status, Ok(s) if s.success()) {
+            let _ = Command::new("git")
+                .current_dir(&dir)
+                .args(["commit", "-q", "-m", message])
+                .status()
+                .await;
+        }
+
+        let out = Command::new("git")
+            .current_dir(&dir)
+            .args(["rev-parse", "--short", "HEAD"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .await?;
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    pub async fn git_show_commit(&self, id: &str, sha: &str) -> Result<String> {
+        if !AppConfig::is_safe_id(sha) {
+            bail!("Invalid git commit hash: {sha}");
+        }
+        let dir = self.project_dir(id)?;
+        let out = Command::new("git")
+            .current_dir(&dir)
+            .args(["show", "--stat", "-p", sha, "--", "code"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await?;
+        if !out.status.success() {
+            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    pub fn list_code_files(&self, id: &str) -> Result<Vec<String>> {
+        let base = self.code_dir(id)?;
+        let mut out = Vec::new();
+        if !base.exists() {
+            return Ok(out);
+        }
+        collect_rel_files(&base, &base, &mut out)?;
+        out.sort();
+        Ok(out)
+    }
+
+    fn resolve_safe_code_path(&self, id: &str, rel: &str) -> Result<PathBuf> {
+        let rel = rel.trim().trim_start_matches('/');
+        if rel.is_empty() || rel.contains("..") || rel.contains('\\') {
+            bail!("Invalid relative code file path: {rel}");
+        }
+        Ok(self.code_dir(id)?.join(rel))
+    }
+
+    pub fn read_code_file(&self, id: &str, rel: &str) -> Result<String> {
+        let p = self.resolve_safe_code_path(id, rel)?;
+        let text = fs::read_to_string(&p)
+            .with_context(|| format!("Failed to read code file {}", p.display()))?;
+        Ok(text)
+    }
+
+    pub fn write_code_file(&self, id: &str, rel: &str, content: &str) -> Result<()> {
+        let p = self.resolve_safe_code_path(id, rel)?;
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&p, content)?;
+        Ok(())
+    }
+
+    /// Deterministically renders `v(N)/render.mp4` by executing `code/pipeline.py` directly
+    /// against the immutable `source.mp4` and `assets/` (0 LLM tokens!).
+    pub async fn render_from_code(
+        &self,
+        cfg: &AppConfig,
+        project_id: &str,
+        label: String,
+    ) -> Result<VersionRecord> {
+        let started = std::time::Instant::now();
+        let proj = self.load(project_id)?;
+        let code_dir = self.code_dir(project_id)?;
+        let pipeline = code_dir.join("pipeline.py");
+        let scene = code_dir.join("scene.json");
+        if !pipeline.is_file() {
+            bail!("code/pipeline.py does not exist yet. Run 'Recover Code from MP4' first.");
+        }
+
+        let target_version = self.next_version_num(&proj);
+        let out_dir = self.version_dir(project_id, target_version)?;
+        fs::create_dir_all(&out_dir)?;
+        let out_mp4 = out_dir.join("render.mp4");
+        let out_sb = out_dir.join("storyboard.png");
+        let source_mp4 = self.source_mp4_path(project_id)?;
+        let assets_dir = self.assets_dir(project_id)?;
+
+        let out = Command::new("python3")
+            .current_dir(&code_dir)
+            .arg(&pipeline)
+            .arg("--source")
+            .arg(&source_mp4)
+            .arg("--assets")
+            .arg(&assets_dir)
+            .arg("--scene")
+            .arg(&scene)
+            .arg("--out")
+            .arg(&out_mp4)
+            .arg("--storyboard")
+            .arg(&out_sb)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .context("Failed to execute python3 code/pipeline.py")?;
+
+        if !out.status.success() {
+            bail!(
+                "code/pipeline.py failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout).trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+
+        let sha = self
+            .commit_code_truth(project_id, &format!("v{target_version}: {label}"))
+            .await
+            .unwrap_or_default();
+
+        self.finalize_new_version(
+            cfg,
+            project_id,
+            target_version,
+            proj.active_version,
+            "code:pipeline.py",
+            "deterministic",
+            format!("v{target_version} · {label}"),
+            label,
+            proj.last_selection.clone(),
+            sha,
+            started.elapsed().as_millis() as u64,
+        )
+        .await
     }
 
     pub async fn import_video(
@@ -308,9 +518,11 @@ impl ProjectStore {
         };
 
         let v0_dir = self.version_dir(&id, 0)?;
-        let assets_dir = self.assets_dir(&id)?;
         fs::create_dir_all(&v0_dir)?;
-        fs::create_dir_all(&assets_dir)?;
+        fs::create_dir_all(self.assets_dir(&id)?)?;
+        fs::create_dir_all(self.code_dir(&id)?)?;
+        fs::create_dir_all(self.analysis_dir(&id)?)?;
+        self.ensure_git_repo(&id).await?;
 
         let render_path = v0_dir.join("render.mp4");
         if copy_file {
@@ -365,6 +577,8 @@ impl ProjectStore {
             source_path: source_path.to_string_lossy().to_string(),
             active_version: 0,
             t3_thread_id: String::new(),
+            code_ready: false,
+            code_summary: String::new(),
             versions: vec![VersionRecord {
                 version: 0,
                 parent_version: None,
@@ -376,6 +590,7 @@ impl ProjectStore {
                 metadata: meta,
                 has_storyboard: has_sb,
                 has_script: false,
+                git_commit: String::new(),
                 elapsed_ms: 0,
                 created_at: now.clone(),
             }],
@@ -562,6 +777,7 @@ impl ProjectStore {
         label: String,
         prompt: String,
         anchor: Option<EditAnchor>,
+        git_commit: String,
         elapsed_ms: u64,
     ) -> Result<VersionRecord> {
         let vdir = self.version_dir(project_id, version)?;
@@ -607,7 +823,8 @@ impl ProjectStore {
             .is_ok()
         };
 
-        let has_script = vdir.join("cut.sh").is_file();
+        let has_script = vdir.join("cut.sh").is_file()
+            || self.code_dir(project_id)?.join("pipeline.py").is_file();
         let now = Utc::now().to_rfc3339();
         let rec = VersionRecord {
             version,
@@ -620,17 +837,41 @@ impl ProjectStore {
             metadata: meta,
             has_storyboard,
             has_script,
+            git_commit,
             elapsed_ms,
             created_at: now.clone(),
         };
 
         let mut proj = self.load(project_id)?;
+        if self.code_dir(project_id)?.join("pipeline.py").is_file() {
+            proj.code_ready = true;
+        }
         proj.versions.push(rec.clone());
         proj.active_version = version;
         proj.updated_at = now;
         self.save(&proj)?;
         Ok(rec)
     }
+}
+
+fn collect_rel_files(root: &Path, cur: &Path, out: &mut Vec<String>) -> Result<()> {
+    for entry in fs::read_dir(cur)? {
+        let entry = entry?;
+        let p = entry.path();
+        let name = entry.file_name();
+        let ns = name.to_string_lossy();
+        if ns == "__pycache__" || ns.starts_with('.') {
+            continue;
+        }
+        if p.is_dir() {
+            collect_rel_files(root, &p, out)?;
+        } else if p.is_file()
+            && let Ok(rel) = p.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().to_string());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

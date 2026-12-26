@@ -143,7 +143,102 @@
     renderCutsTab();
     renderDirectorFeed();
     renderPinnedStrip();
+    updateCodeTruthBadge();
+    await loadCodeFiles();
     await loadVersionMedia(state.activeVersion, keepPlayhead ? prevTime : (proj.last_selection?.playhead_sec || 0));
+  }
+
+  function updateCodeTruthBadge() {
+    const ready = !!(state.current && state.current.code_ready);
+    const b = $('badge-code');
+    const topBtn = $('btn-recover-top');
+    if (!state.current) {
+      b.textContent = '纯 MP4';
+      b.className = 'nle-tag';
+      topBtn.classList.add('hidden');
+      return;
+    }
+    if (ready) {
+      b.textContent = '</> Code-as-Truth ✓';
+      b.className = 'nle-tag tag-code-ok';
+      topBtn.classList.add('hidden');
+    } else {
+      b.textContent = '纯 MP4 · 未建 Code';
+      b.className = 'nle-tag';
+      topBtn.classList.remove('hidden');
+    }
+  }
+
+  async function loadCodeFiles() {
+    if (!state.current) return;
+    const pid = encodeURIComponent(state.current.id);
+    const d = await api(`/api/projects/${pid}/code`);
+    const sel = $('code-file-select');
+    const prev = sel.value;
+    sel.innerHTML = '';
+    const files = d.files || [];
+    if (!files.length) {
+      sel.innerHTML = '<option value="">（尚无 code/ 文件）</option>';
+      $('code-editor').value = '';
+      $('code-status-hint').textContent = '纯 MP4 尚未恢复为 Code：点击「逆向恢复」或直接发剪辑指令，Astra 将自动生成 scene.json + pipeline.py。';
+      return;
+    }
+    for (const f of files) {
+      const opt = document.createElement('option');
+      opt.value = f;
+      opt.textContent = `code/${f}`;
+      sel.appendChild(opt);
+    }
+    const target = files.includes(prev) ? prev : (files.includes('scene.json') ? 'scene.json' : files[0]);
+    sel.value = target;
+    $('code-status-hint').textContent = 'Code-as-Truth 已就绪：修改任意参数后点击下方按钮即可 0 Token 从不可变母片确定性重渲染。';
+    await openCodeFile(target);
+  }
+
+  async function openCodeFile(relPath) {
+    if (!state.current || !relPath) return;
+    const pid = encodeURIComponent(state.current.id);
+    const d = await api(`/api/projects/${pid}/code/file?path=${encodeURIComponent(relPath)}`);
+    $('code-editor').value = d.content || '';
+  }
+
+  async function triggerRecoverCode() {
+    if (!state.current) return alert('请先新建或打开一个视频工程');
+    const effort = $('effort-select').value;
+    const hint = prompt('可选：告诉 Astra 关于这条 MP4 的额外线索（留空则纯视觉+探测自动逆向恢复）：', '') || '';
+    try {
+      await api(`/api/projects/${encodeURIComponent(state.current.id)}/recover-code`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reasoning_effort: effort, hint }),
+      });
+    } catch (err) {
+      alert(`逆向恢复启动失败: ${err.message}`);
+    }
+  }
+
+  async function saveAndRenderFromCode() {
+    if (!state.current) return;
+    const rel = $('code-file-select').value;
+    if (!rel) return alert('尚无可渲染的 code/ 文件，请先点击「逆向恢复」');
+    const pid = encodeURIComponent(state.current.id);
+    setGlobalStatus('blue', '保存 Code 并从母片确定性重渲染…');
+    try {
+      await api(`/api/projects/${pid}/code/file`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: rel, content: $('code-editor').value }),
+      });
+      await api(`/api/projects/${pid}/render-code`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label: `手动微调 code/${rel}` }),
+      });
+      setGlobalStatus('ok', '就绪');
+    } catch (err) {
+      setGlobalStatus('red', '重渲染失败');
+      alert(`从 Code 重渲染失败:\n${err.message}`);
+    }
   }
 
   async function loadVersionMedia(version, seekTo = 0) {
@@ -478,11 +573,11 @@
       card.className = `bin-card ${v.version === state.activeVersion ? 'pinned' : ''}`;
       card.innerHTML = `
         <div class="bin-name">${v.label}</div>
-        <div class="bin-sub mono">${m.width}×${m.height} · ${m.duration_sec.toFixed(2)}s · ${fmtSize(m.size_bytes)} ${v.reasoning_effort ? `· ${v.reasoning_effort}` : ''}</div>
+        <div class="bin-sub mono">${m.width}×${m.height} · ${m.duration_sec.toFixed(2)}s · ${fmtSize(m.size_bytes)} ${v.git_commit ? `· #${v.git_commit}` : ''}</div>
         <div class="row-gap">
           <button class="nle-btn nle-btn-xs btn-use" type="button">${v.version === state.activeVersion ? '当前' : '加载'}</button>
           <button class="nle-btn nle-btn-xs btn-cmp" type="button">对比 A</button>
-          ${v.has_script ? '<button class="nle-btn nle-btn-xs btn-sc" type="button">cut.sh</button>' : ''}
+          ${v.git_commit ? '<button class="nle-btn nle-btn-xs btn-diff" type="button">git diff</button>' : ''}
           ${v.has_storyboard ? '<button class="nle-btn nle-btn-xs btn-sb" type="button">拼图</button>' : ''}
         </div>
       `;
@@ -494,13 +589,13 @@
       };
       const sb = card.querySelector('.btn-sb');
       if (sb) sb.onclick = () => showInspect(`v${v.version} 审片接触表`, `<img src="/api/projects/${pid}/versions/${v.version}/storyboard" style="width:100%;border-radius:6px" />`);
-      const sc = card.querySelector('.btn-sc');
-      if (sc) sc.onclick = async () => {
-        const txt = await (await fetch(`/api/projects/${pid}/versions/${v.version}/script`)).text();
+      const df = card.querySelector('.btn-diff');
+      if (df) df.onclick = async () => {
+        const txt = await (await fetch(`/api/projects/${pid}/versions/${v.version}/diff`)).text();
         const pre = document.createElement('pre');
         pre.className = 'code-pre';
         pre.textContent = txt;
-        showInspect(`v${v.version} 可复现剪辑脚本 (cut.sh)`, pre.outerHTML);
+        showInspect(`v${v.version} Code-as-Truth Git Diff (#${v.git_commit})`, pre.outerHTML);
       };
       list.appendChild(card);
     }
@@ -660,6 +755,12 @@
         await loadProject(state.current.id, true);
       }
       await refreshProjects(state.current ? state.current.id : null);
+    });
+    es.addEventListener('code_recovered', async (ev) => {
+      const d = JSON.parse(ev.data);
+      if (state.current && d.project_id === state.current.id) {
+        await loadProject(state.current.id, true);
+      }
     });
   }
 
@@ -833,15 +934,21 @@
     $('btn-open-settings').onclick = () => $('settings-modal').classList.remove('hidden');
 
     // Left Dock Tabs
-    const ltabs = [['ltab-bin', 'lpanel-bin'], ['ltab-ctx', 'lpanel-ctx'], ['ltab-cuts', 'lpanel-cuts']];
+    const ltabs = [['ltab-bin', 'lpanel-bin'], ['ltab-ctx', 'lpanel-ctx'], ['ltab-code', 'lpanel-code'], ['ltab-cuts', 'lpanel-cuts']];
     ltabs.forEach(([t, p]) => {
       $(t).onclick = () => {
         ltabs.forEach(([tt, pp]) => {
           $(tt).classList.toggle('active', tt === t);
           $(pp).classList.toggle('active', pp === p);
         });
+        if (t === 'ltab-code') loadCodeFiles();
       };
     });
+
+    $('btn-recover-top').onclick = triggerRecoverCode;
+    $('btn-recover-code').onclick = triggerRecoverCode;
+    $('code-file-select').onchange = (e) => openCodeFile(e.target.value);
+    $('btn-save-render-code').onclick = saveAndRenderFromCode;
 
     // Primary video upload/import
     const dzv = $('dropzone-video');

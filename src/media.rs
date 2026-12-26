@@ -359,6 +359,37 @@ pub async fn capture_frame_png(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn capture_box_crop_png(
+    ffmpeg_bin: &str,
+    video_path: &Path,
+    time_sec: f64,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    out_png: &Path,
+) -> Result<()> {
+    let ts = format!("{:.3}", time_sec.max(0.0));
+    let crop = format!("crop={w}:{h}:{x}:{y}");
+    let out = Command::new(ffmpeg_bin)
+        .args(["-y", "-v", "error", "-ss", &ts, "-i"])
+        .arg(video_path)
+        .args(["-vf", &crop, "-frames:v", "1"])
+        .arg(out_png)
+        .output()
+        .await
+        .context("Failed to invoke ffmpeg for box crop capture")?;
+
+    if !out.status.success() {
+        bail!(
+            "ffmpeg capture box crop failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 pub async fn generate_storyboard(
     ffmpeg_bin: &str,
     video_path: &Path,

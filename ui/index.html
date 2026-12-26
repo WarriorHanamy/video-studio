@@ -22,8 +22,8 @@
         </div>
 
         <div class="nle-status-bar">
-          <span id="badge-code" class="nle-tag">纯 MP4</span>
-          <button id="btn-recover-top" class="nle-btn nle-btn-xs hidden" type="button" title="让 Astra 逆向分析 MP4 恢复为可编辑 scene.json + pipeline.py">🧬 恢复为 Code</button>
+          <span id="badge-realtime" class="nle-tag tag-realtime" title="实时监控 code/ 变更并在毫秒级热编译重渲染">⚡ 实时重渲染</span>
+          <span id="badge-code" class="nle-tag">Code-as-Truth</span>
           <span id="badge-hw" class="nle-tag">NVENC</span>
           <span id="badge-model" class="nle-tag tag-astra">gpt-6.3-astra · high</span>
           <div id="global-status" class="nle-status-pill">
@@ -75,19 +75,15 @@
             </div>
           </div>
 
-          <!-- LEFT PANEL 3: CODE-AS-TRUTH (SCENE.JSON + PIPELINE.PY) -->
+          <!-- LEFT PANEL 3: CODE-AS-TRUTH INSPECTOR (READ-ONLY · FULLY ASTRA-MANAGED) -->
           <div id="lpanel-code" class="dock-panel">
             <div class="code-truth-bar">
               <div class="row-gap">
-                <select id="code-file-select" class="nle-select nle-select-xs flex-1" aria-label="选择 Code 文件"></select>
-                <button id="btn-recover-code" class="nle-btn nle-btn-xs" type="button" title="从纯 MP4 逆向恢复或重建 code/">🧬 逆向恢复</button>
+                <select id="code-file-select" class="nle-select nle-select-xs flex-1" aria-label="查看 Code 文件"></select>
               </div>
-              <div id="code-status-hint" class="muted">纯 MP4 尚未恢复为 Code：点击「逆向恢复」或直接发一条剪辑指令，Astra 将自动生成 scene.json + pipeline.py。</div>
+              <div id="code-status-hint" class="muted">导入 MP4 后由 Astra 自动逆向生成并全权维护，你只需用时间轴/画面/自然语言下指令。</div>
             </div>
-            <textarea id="code-editor" class="code-editor mono" spellcheck="false" placeholder="// 恢复为 Code-as-Truth 后，在此直接查看/微调 scene.json 与 pipeline.py"></textarea>
-            <div class="code-truth-actions">
-              <button id="btn-save-render-code" class="nle-btn nle-btn-accent nle-btn-xs flex-1" type="button">▶ 保存 Code 并从母片确定性重渲染 (0 Token)</button>
-            </div>
+            <pre id="code-viewer" class="code-editor mono"></pre>
           </div>
 
           <!-- LEFT PANEL 4: NON-DESTRUCTIVE CUTS / VERSIONS -->
@@ -122,9 +118,10 @@
 
             <div id="player-stage" class="player-stage hidden">
               <div id="media-frame" class="media-frame">
-                <video id="video-main" playsinline preload="metadata"></video>
+                <video id="video-main" playsinline preload="auto"></video>
+                <span id="live-preview-badge" class="live-preview-badge hidden">⚡ 实时重渲染预览</span>
                 <div id="compare-layer" class="compare-layer hidden">
-                  <video id="video-compare" muted playsinline preload="metadata"></video>
+                  <video id="video-compare" muted playsinline preload="auto"></video>
                   <span id="compare-label-a" class="cmp-badge cmp-left">A · v0</span>
                 </div>
                 <span id="compare-label-b" class="cmp-badge cmp-right hidden">B · 当前</span>

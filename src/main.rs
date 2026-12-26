@@ -2,6 +2,7 @@ mod agent;
 mod config;
 mod media;
 mod project;
+mod watcher;
 mod window;
 
 use crate::agent::{DirectorEditRequest, JobManager, RecoverCodeRequest, StudioEvent};
@@ -248,6 +249,22 @@ async fn api_import_project(
         .import_video(&cfg, req.title, &p, req.copy.unwrap_or(false))
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+
+    // Automatically reverse-recover MP4 -> Code-as-Truth in background (zero manual click)
+    let _ = st
+        .jobs
+        .clone()
+        .start_recover_code(
+            cfg,
+            st.store.clone(),
+            proj.id.clone(),
+            RecoverCodeRequest {
+                reasoning_effort: None,
+                hint: String::new(),
+            },
+        )
+        .await;
+
     Ok(Json(serde_json::json!(proj)))
 }
 
@@ -306,6 +323,22 @@ async fn api_upload_project(
     let res = st.store.import_video(&cfg, derived_title, &src, true).await;
     let _ = fs::remove_file(&src);
     let proj = res.map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+
+    // Automatically reverse-recover uploaded MP4 -> Code-as-Truth in background
+    let _ = st
+        .jobs
+        .clone()
+        .start_recover_code(
+            cfg,
+            st.store.clone(),
+            proj.id.clone(),
+            RecoverCodeRequest {
+                reasoning_effort: None,
+                hint: String::new(),
+            },
+        )
+        .await;
+
     Ok(Json(serde_json::json!(proj)))
 }
 
@@ -515,7 +548,7 @@ async fn stream_file_with_range(path: &Path, headers: &HeaderMap, content_type: 
                 header::CONTENT_RANGE,
                 format!("bytes {start}-{end}/{total}"),
             )
-            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")
             .body(Body::from(buf))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
     } else {
@@ -528,7 +561,7 @@ async fn stream_file_with_range(path: &Path, headers: &HeaderMap, content_type: 
             .header(header::CONTENT_TYPE, content_type)
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CONTENT_LENGTH, total.to_string())
-            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::CACHE_CONTROL, "no-store, no-cache, must-revalidate")
             .body(Body::from(buf))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
     }
@@ -565,6 +598,17 @@ async fn api_version_video(
     headers: HeaderMap,
 ) -> Response {
     let Ok(path) = st.store.version_video_path(&id, ver) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    stream_file_with_range(&path, &headers, "video/mp4").await
+}
+
+async fn api_live_preview_video(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(path) = st.store.live_preview_path(&id) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     stream_file_with_range(&path, &headers, "video/mp4").await
@@ -845,6 +889,10 @@ fn build_router(state: AppState) -> Router {
         )
         // Media & rendering
         .route(
+            "/api/projects/{id}/live-preview",
+            get(api_live_preview_video),
+        )
+        .route(
             "/api/projects/{id}/versions/{ver}/video",
             get(api_version_video),
         )
@@ -920,10 +968,34 @@ fn main() -> anyhow::Result<()> {
     let jobs = Arc::new(JobManager::new(events_tx.clone()));
     let nvenc_available = rt.block_on(detect_nvenc(&cfg.ffmpeg_bin));
 
+    // Smart single-instance attach: if a headless/background Video Studio already owns bind_addr,
+    // open the native window directly against it instead of failing with AddrInUse!
+    let listener = match rt.block_on(tokio::net::TcpListener::bind(bind_addr)) {
+        Ok(l) => Some(l),
+        Err(err) if !headless && err.kind() == std::io::ErrorKind::AddrInUse => {
+            tracing::info!(
+                "Video Studio daemon already running at {open_url}; attaching native window"
+            );
+            None
+        }
+        Err(err) => return Err(err.into()),
+    };
+
     if let Some(path_str) = import_on_start {
         let p = PathBuf::from(&path_str);
-        if p.is_file() {
-            let _ = rt.block_on(store.import_video(&cfg, None, &p, false));
+        if p.is_file()
+            && listener.is_some()
+            && let Ok(proj) = rt.block_on(store.import_video(&cfg, None, &p, false))
+        {
+            let _ = rt.block_on(jobs.clone().start_recover_code(
+                cfg.clone(),
+                store.clone(),
+                proj.id,
+                RecoverCodeRequest {
+                    reasoning_effort: None,
+                    hint: String::new(),
+                },
+            ));
         }
     }
 
@@ -935,21 +1007,43 @@ fn main() -> anyhow::Result<()> {
         nvenc_available,
     };
 
-    let router = build_router(state);
-    let listener = rt.block_on(tokio::net::TcpListener::bind(bind_addr))?;
-    tracing::info!(
-        "Video Studio listening on http://{bind_addr}/ (NVENC={nvenc_available}, headless={headless})"
-    );
-
     if headless {
+        let l = listener.expect("headless mode requires listener");
+        let _watcher = rt.block_on(async {
+            watcher::spawn_realtime_watcher(
+                state.cfg.clone(),
+                state.store.clone(),
+                state.jobs.clone(),
+                state.events.clone(),
+            )
+        });
+        let router = build_router(state);
+        tracing::info!(
+            "Video Studio listening on http://{bind_addr}/ (NVENC={nvenc_available}, headless=true)"
+        );
         rt.block_on(async move {
-            axum::serve(listener, router).await?;
+            let _keep_watcher = _watcher;
+            axum::serve(l, router).await?;
             Ok::<(), anyhow::Error>(())
         })?;
     } else {
-        std::thread::spawn(move || {
-            let _ = rt.block_on(async move { axum::serve(listener, router).await });
-        });
+        if let Some(l) = listener {
+            let w_cfg = state.cfg.clone();
+            let w_store = state.store.clone();
+            let w_jobs = state.jobs.clone();
+            let w_events = state.events.clone();
+            let router = build_router(state);
+            tracing::info!(
+                "Video Studio listening on http://{bind_addr}/ (NVENC={nvenc_available}, native window)"
+            );
+            std::thread::spawn(move || {
+                let _ = rt.block_on(async move {
+                    let _watcher =
+                        watcher::spawn_realtime_watcher(w_cfg, w_store, w_jobs, w_events);
+                    axum::serve(l, router).await
+                });
+            });
+        }
         window::open_native_window(&open_url)?;
     }
     Ok(())

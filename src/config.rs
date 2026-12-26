@@ -59,16 +59,8 @@ impl Default for AppConfig {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         let home_dir = PathBuf::from(&home);
 
-        let workspace_dir = std::env::var("VIDEO_STUDIO_WORKSPACE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home_dir.join(".local/share/video-studio/workspace"));
-
-        let bind_addr = std::env::var("VIDEO_STUDIO_BIND")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "127.0.0.1:7843".to_string());
+        let workspace_dir = home_dir.join(".local/share/video-studio/workspace");
+        let bind_addr = "127.0.0.1:7843".to_string();
 
         let mut watch_dirs = Vec::new();
         let default_inputs = home_dir.join("video-studio/inputs");
@@ -110,22 +102,45 @@ impl AppConfig {
         }
     }
 
+    fn apply_env_overrides(mut cfg: Self) -> Self {
+        if let Some(ws) = std::env::var("VIDEO_STUDIO_WORKSPACE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            cfg.workspace_dir = PathBuf::from(ws);
+        }
+        if let Some(bind) = std::env::var("VIDEO_STUDIO_BIND")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            cfg.bind_addr = bind;
+        }
+        cfg
+    }
+
     pub fn load_or_init() -> Result<Self> {
         let path = Self::config_path();
-        if path.exists() {
+        let base_cfg = if path.exists() {
             let raw = fs::read_to_string(&path)
                 .with_context(|| format!("Failed to read config: {}", path.display()))?;
-            // If an older schema exists, fail-clean by migrating known fields or defaulting safely
             if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
                 cfg.reasoning_effort =
                     Self::validate_effort(&cfg.reasoning_effort).unwrap_or_else(|_| "high".into());
-                fs::create_dir_all(&cfg.workspace_dir)?;
-                return Ok(cfg);
+                cfg
+            } else {
+                let def = Self::default();
+                def.save()?;
+                def
             }
-        }
-        let cfg = Self::default();
+        } else {
+            let def = Self::default();
+            def.save()?;
+            def
+        };
+
+        // Apply env overrides strictly in-memory so temporary test/CLI overrides never pollute config.json
+        let cfg = Self::apply_env_overrides(base_cfg);
         fs::create_dir_all(&cfg.workspace_dir)?;
-        cfg.save()?;
         Ok(cfg)
     }
 

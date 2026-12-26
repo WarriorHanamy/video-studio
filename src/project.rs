@@ -200,6 +200,10 @@ impl ProjectStore {
         Ok(Self { root })
     }
 
+    pub fn productions_root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn project_dir(&self, id: &str) -> Result<PathBuf> {
         if !AppConfig::is_safe_id(id) {
             bail!("Invalid production id: {id}");
@@ -212,6 +216,13 @@ impl ProjectStore {
             .project_dir(id)?
             .join("versions")
             .join(format!("v{version}")))
+    }
+
+    pub fn live_preview_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self
+            .project_dir(id)?
+            .join("versions")
+            .join("live_preview.mp4"))
     }
 
     pub fn assets_dir(&self, id: &str) -> Result<PathBuf> {
@@ -405,6 +416,96 @@ impl ProjectStore {
         }
         fs::write(&p, content)?;
         Ok(())
+    }
+
+    pub async fn has_uncommitted_code_changes(&self, id: &str) -> bool {
+        let Ok(dir) = self.project_dir(id) else {
+            return false;
+        };
+        if !dir.join(".git").exists() {
+            return dir.join("code/pipeline.py").is_file() && dir.join("code/scene.json").is_file();
+        }
+        let Ok(out) = Command::new("git")
+            .current_dir(&dir)
+            .args(["status", "--porcelain", "--", "code"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .await
+        else {
+            return false;
+        };
+        !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+    }
+
+    /// Fast isolated live-preview compilation of `code/pipeline.py` -> `versions/live_preview.mp4`
+    /// without mutating version history or Git commits (safe while Astra is mid-edit).
+    pub async fn compile_live_preview(&self, project_id: &str) -> Result<(PathBuf, u64)> {
+        let started = std::time::Instant::now();
+        let code_dir = self.code_dir(project_id)?;
+        let pipeline = code_dir.join("pipeline.py");
+        let scene = code_dir.join("scene.json");
+        if !pipeline.is_file() || !scene.is_file() {
+            bail!("code/pipeline.py or code/scene.json missing");
+        }
+
+        // Fast fail-closed validation before spawning ffmpeg
+        let scene_raw = fs::read_to_string(&scene)?;
+        let _: serde_json::Value =
+            serde_json::from_str(&scene_raw).context("code/scene.json is not valid JSON yet")?;
+
+        let py_chk = Command::new("python3")
+            .args(["-m", "py_compile"])
+            .arg(&pipeline)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await?;
+        if !py_chk.status.success() {
+            bail!(
+                "code/pipeline.py syntax incomplete: {}",
+                String::from_utf8_lossy(&py_chk.stderr).trim()
+            );
+        }
+
+        let source_mp4 = self.source_mp4_path(project_id)?;
+        let assets_dir = self.assets_dir(project_id)?;
+        let live_path = self.live_preview_path(project_id)?;
+        if let Some(parent) = live_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_path = live_path.with_file_name(format!(
+            ".live_preview_{}.mp4",
+            &uuid::Uuid::new_v4().to_string()[..8]
+        ));
+
+        let out = Command::new("python3")
+            .current_dir(&code_dir)
+            .arg(&pipeline)
+            .arg("--source")
+            .arg(&source_mp4)
+            .arg("--assets")
+            .arg(&assets_dir)
+            .arg("--scene")
+            .arg(&scene)
+            .arg("--out")
+            .arg(&tmp_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .context("Failed to execute python3 code/pipeline.py for live preview")?;
+
+        if !out.status.success() || !tmp_path.is_file() {
+            let _ = fs::remove_file(&tmp_path);
+            bail!(
+                "live preview compile failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+
+        fs::rename(&tmp_path, &live_path)?;
+        Ok((live_path, started.elapsed().as_millis() as u64))
     }
 
     /// Deterministically renders `v(N)/render.mp4` by executing `code/pipeline.py` directly

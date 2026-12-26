@@ -4,10 +4,13 @@ Application-native, single-binary **Rust Agentic NLE (Non-Linear Video Editor)**
 
 ## Design Philosophy
 
-- **Code as Truth (Even When Input Is Only a Raw `.mp4`)**:
+- **Code as Truth + Real-Time Re-Render (Zero Manual Clicks)**:
   - Never chain lossy re-encodes (`v0.mp4 → v1.mp4 → v2.mp4`). Every production is backed by a Git-versioned `code/` workspace (`code/scene.json` + `code/pipeline.py`) that compiles every version in **one clean pass from immutable `source.mp4` + `assets/`**.
-  - **MP4 → Code Reverse Recovery**: When you start from a raw `.mp4` alone, Video Studio runs structural `ffmpeg` analysis (scene-cut detection, silence spans, keyframe extraction → `analysis/probe_report.json`) and invokes **Astra (`gpt-6.3-astra`, `reasoningEffort >= high`)** to inspect the frames & any linked projects and reconstruct an editable declarative `code/scene.json` + executable `code/pipeline.py`.
-  - **Direct Code Tweak + 0-Token Re-Render**: Inspect and edit `code/scene.json` or `code/pipeline.py` right inside the `</> Code` dock tab, view exact `git diff` per version, and re-render deterministically with zero LLM tokens.
+  - **Automatic MP4 → Code Reverse Recovery**: Importing or uploading a raw `.mp4` automatically triggers structural `ffmpeg` analysis (scene-cut detection, silence spans, keyframe extraction → `analysis/probe_report.json`) and dispatches **Astra (`gpt-6.3-astra`, `reasoningEffort >= high`)** in the background to reconstruct `code/scene.json` + `code/pipeline.py` — no manual recovery button required.
+  - **Real-Time Code Watcher & Sub-Second NVENC Re-Render (`src/watcher.rs`)**:
+    - While Astra is actively editing, any update to `code/{scene.json,pipeline.py}` or `versions/vN/render.mp4` triggers an isolated NVENC live preview compile (`~500ms`) and immediately pushes `live_preview_ready` over SSE to hot-swap and repaint the Cinema Monitor in real time (`⚡ 实时重渲染预览`).
+    - When idle, any edit to `code/` (e.g., from T3 mobile, CLI, or another agent) automatically triggers a deterministic 0-token NVENC re-render, Git commit, and instant Cinema Monitor swap (`version_created`).
+  - **Live Astra Progress Streaming & 1:1 Box Crop Anchors**: Real-time SSE streams Astra's intermediate reasoning steps and ticking elapsed time straight into the NLE Director dock, while pre-capturing playhead frames and 1:1 cropped `NormBox` snapshots so Astra sees exact pixels on turn 1.
 - **No Fast/Slow Model Split**: Video editing demands frame-accurate timing, audio/video sync, and visual restraint on every pass. Every edit runs unified **Codex (`gpt-6.3-astra`)** with **`reasoningEffort` enforced at `high` or `xhigh`** (never downgraded).
 - **Persistent Production Bundle per MP4**: Each primary `.mp4` lives as a durable production (`production.json`) preserving:
   - Non-destructive version stack (`v0` immutable source → `v1`, `v2`, … each with `render.mp4`, `storyboard.png`, and reproducible `cut.sh`)
@@ -52,11 +55,12 @@ Stored at `~/.config/video-studio/config.json` (`0600` permissions) and editable
 
 ```text
 src/
-├── main.rs      # Axum server, HTTP 206 Byte-Range streaming, multipart bin upload, SSE
-├── config.rs    # Persistent config + fail-closed reasoning_effort >= high validation
-├── media.rs     # ffprobe metadata, live NVENC probe, filmstrip, waveform, storyboard
-├── project.rs   # Persistent ProductionProject (MP4 + Media Bin + Context Projects + Thread)
-├── agent.rs     # Unified Astra (high/xhigh) surgical prompt builder & T3/Codex runner
+├── main.rs      # Axum server, HTTP 206 Byte-Range streaming, live-preview endpoint, SSE
+├── config.rs    # Persistent config (in-memory env overrides) + reasoning_effort >= high floor
+├── media.rs     # ffprobe metadata, live NVENC probe, filmstrip, waveform, box-crop capture
+├── project.rs   # Persistent ProductionProject (MP4 + Code-as-Truth Git + Media Bin + Thread)
+├── agent.rs     # Unified Astra (high/xhigh) prompt builder, live T3 progress poller & runner
+├── watcher.rs   # Always-on notify watcher for sub-second NVENC live preview & auto re-render
 └── window.rs    # tao + wry native desktop WebView (Wayland/NVIDIA/Fcitx5 ready)
 ui/              # Application-native NLE darkroom HTML/CSS/JS (zero external CDN/npm)
 ```

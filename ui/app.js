@@ -21,6 +21,11 @@
     audioChunks: [],
     speechRec: null,
     saveTimer: null,
+    mediaLoadSeq: 0,
+    livePreviewActive: false,
+    liveRenderDetail: '',
+    liveTickTimer: null,
+    finalFlashTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -89,14 +94,14 @@
     connectSSE();
   }
 
-  async function refreshProjects(selectId = null) {
+  async function refreshProjectDropdown(selectId = null) {
     const d = await api('/api/projects');
     state.projects = d.projects || [];
     const sel = $('project-select');
     sel.innerHTML = '';
     if (!state.projects.length) {
       sel.innerHTML = '<option value="">（点击右侧新建持久化视频工程）</option>';
-      return;
+      return null;
     }
     for (const p of state.projects) {
       const opt = document.createElement('option');
@@ -107,11 +112,25 @@
     const target = selectId || (state.current ? state.current.id : state.projects[0].id);
     if (state.projects.some((p) => p.id === target)) {
       sel.value = target;
+      return target;
+    }
+    return null;
+  }
+
+  async function refreshProjects(selectId = null) {
+    const target = await refreshProjectDropdown(selectId);
+    if (target) {
       await loadProject(target);
     }
   }
 
-  async function loadProject(id, keepPlayhead = false) {
+  async function loadProject(id, opts = {}) {
+    // Support boolean second arg for backwards compatibility
+    if (typeof opts === 'boolean') opts = { keepPlayhead: opts };
+    const keepPlayhead = !!opts.keepPlayhead;
+    const skipMedia = !!opts.skipMedia;
+    const flashFinalVer = opts.flashFinal ?? null;
+
     const prevTime = keepPlayhead ? $('video-main').currentTime || 0 : 0;
     const proj = await api(`/api/projects/${encodeURIComponent(id)}`);
     state.current = proj;
@@ -145,27 +164,34 @@
     renderPinnedStrip();
     updateCodeTruthBadge();
     await loadCodeFiles();
-    await loadVersionMedia(state.activeVersion, keepPlayhead ? prevTime : (proj.last_selection?.playhead_sec || 0));
+    if (!skipMedia) {
+      await loadVersionMedia(
+        state.activeVersion,
+        keepPlayhead ? prevTime : (proj.last_selection?.playhead_sec || 0),
+        flashFinalVer
+      );
+    }
   }
 
   function updateCodeTruthBadge() {
-    const ready = !!(state.current && state.current.code_ready);
     const b = $('badge-code');
-    const topBtn = $('btn-recover-top');
     if (!state.current) {
-      b.textContent = '纯 MP4';
+      b.textContent = 'Code-as-Truth';
       b.className = 'nle-tag';
-      topBtn.classList.add('hidden');
       return;
     }
-    if (ready) {
+    const recovering = state.jobs.some(
+      (j) => j.status === 'running' && j.kind === 'recover_code' && j.project_id === state.current.id
+    );
+    if (recovering) {
+      b.textContent = '🧬 自动建模 Code 中…';
+      b.className = 'nle-tag tag-code-busy';
+    } else if (state.current.code_ready) {
       b.textContent = '</> Code-as-Truth ✓';
       b.className = 'nle-tag tag-code-ok';
-      topBtn.classList.add('hidden');
     } else {
-      b.textContent = '纯 MP4 · 未建 Code';
+      b.textContent = '等待自动建模 Code';
       b.className = 'nle-tag';
-      topBtn.classList.remove('hidden');
     }
   }
 
@@ -178,9 +204,9 @@
     sel.innerHTML = '';
     const files = d.files || [];
     if (!files.length) {
-      sel.innerHTML = '<option value="">（尚无 code/ 文件）</option>';
-      $('code-editor').value = '';
-      $('code-status-hint').textContent = '纯 MP4 尚未恢复为 Code：点击「逆向恢复」或直接发剪辑指令，Astra 将自动生成 scene.json + pipeline.py。';
+      sel.innerHTML = '<option value="">（Astra 自动建模中…）</option>';
+      $('code-viewer').textContent = '';
+      $('code-status-hint').textContent = '导入 MP4 后 Astra 已自动在后台逆向生成 scene.json + pipeline.py，无需任何手动操作。';
       return;
     }
     for (const f of files) {
@@ -191,7 +217,7 @@
     }
     const target = files.includes(prev) ? prev : (files.includes('scene.json') ? 'scene.json' : files[0]);
     sel.value = target;
-    $('code-status-hint').textContent = 'Code-as-Truth 已就绪：修改任意参数后点击下方按钮即可 0 Token 从不可变母片确定性重渲染。';
+    $('code-status-hint').textContent = '只读真相代码视图 · 实时监控 code/ 变更并毫秒级自动热渲染（全权由 Astra 维护）。';
     await openCodeFile(target);
   }
 
@@ -199,71 +225,98 @@
     if (!state.current || !relPath) return;
     const pid = encodeURIComponent(state.current.id);
     const d = await api(`/api/projects/${pid}/code/file?path=${encodeURIComponent(relPath)}`);
-    $('code-editor').value = d.content || '';
+    $('code-viewer').textContent = d.content || '';
   }
 
-  async function triggerRecoverCode() {
-    if (!state.current) return alert('请先新建或打开一个视频工程');
-    const effort = $('effort-select').value;
-    const hint = prompt('可选：告诉 Astra 关于这条 MP4 的额外线索（留空则纯视觉+探测自动逆向恢复）：', '') || '';
-    try {
-      await api(`/api/projects/${encodeURIComponent(state.current.id)}/recover-code`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reasoning_effort: effort, hint }),
-      });
-    } catch (err) {
-      alert(`逆向恢复启动失败: ${err.message}`);
+  function swapVideoSource(url, seekTo, seq, onReady) {
+    const vid = $('video-main');
+    const wasPlaying = !vid.paused && !vid.ended;
+    vid.preload = 'auto';
+    vid.onloadedmetadata = () => {
+      if (seq !== state.mediaLoadSeq) return;
+      const d = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 0;
+      const target = d > 0 ? Math.min(Math.max(0, seekTo), Math.max(0, d - 0.05)) : 0;
+      // Nudge 0.001s when seeking to 0 so WebKitGTK/Chromium guarantees a fresh GPU frame repaint
+      vid.currentTime = target === 0 && d > 0.1 ? 0.001 : target;
+      if (onReady) onReady(d);
+      if (wasPlaying) vid.play().catch(() => {});
+    };
+    vid.src = url;
+    vid.load();
+  }
+
+  function showMonitorBadge(text, isFinal = false, autoHideMs = 0) {
+    const el = $('live-preview-badge');
+    clearTimeout(state.finalFlashTimer);
+    el.textContent = text;
+    el.classList.toggle('final', isFinal);
+    el.classList.remove('hidden');
+    if (autoHideMs > 0) {
+      state.finalFlashTimer = setTimeout(() => {
+        if (!state.livePreviewActive) el.classList.add('hidden');
+      }, autoHideMs);
     }
   }
 
-  async function saveAndRenderFromCode() {
+  function hideMonitorBadge() {
+    clearTimeout(state.finalFlashTimer);
+    $('live-preview-badge').classList.add('hidden');
+  }
+
+  async function loadLivePreviewMedia(rev, elapsedMs, source) {
     if (!state.current) return;
-    const rel = $('code-file-select').value;
-    if (!rel) return alert('尚无可渲染的 code/ 文件，请先点击「逆向恢复」');
+    state.livePreviewActive = true;
     const pid = encodeURIComponent(state.current.id);
-    setGlobalStatus('blue', '保存 Code 并从母片确定性重渲染…');
-    try {
-      await api(`/api/projects/${pid}/code/file`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: rel, content: $('code-editor').value }),
-      });
-      await api(`/api/projects/${pid}/render-code`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ label: `手动微调 code/${rel}` }),
-      });
-      setGlobalStatus('ok', '就绪');
-    } catch (err) {
-      setGlobalStatus('red', '重渲染失败');
-      alert(`从 Code 重渲染失败:\n${err.message}`);
-    }
+    const seekTo = $('video-main').currentTime || 0;
+    const seq = ++state.mediaLoadSeq;
+    const url = `/api/projects/${pid}/live-preview?rev=${rev}&t=${Date.now()}`;
+    const label = source === 'astra_render'
+      ? '⚡ 实时重渲染预览 · 新成片已上屏'
+      : `⚡ 实时重渲染预览${elapsedMs ? ` · ${elapsedMs}ms NVENC` : ''}`;
+    showMonitorBadge(label, false, 0);
+
+    swapVideoSource(url, seekTo, seq, (d) => {
+      if (d > 0) {
+        if (state.endSec > d || state.endSec <= state.startSec) {
+          state.startSec = 0;
+          state.endSec = d;
+        }
+        drawRuler(d);
+        renderFxLane(d);
+        updateTimelineUI();
+        updateBoxUI();
+      }
+    });
   }
 
-  async function loadVersionMedia(version, seekTo = 0) {
+  async function loadVersionMedia(version, seekTo = 0, flashFinalVer = null) {
     if (!state.current) return;
     state.activeVersion = version;
+    state.livePreviewActive = false;
     const ver = currentVerObj();
     if (!ver) return;
 
+    if (flashFinalVer != null) {
+      showMonitorBadge(`✓ v${flashFinalVer} 实时编译上线`, true, 2800);
+    } else {
+      hideMonitorBadge();
+    }
+
     const pid = encodeURIComponent(state.current.id);
+    const seq = ++state.mediaLoadSeq;
     const vUrl = `/api/projects/${pid}/versions/${version}/video?t=${Date.now()}`;
-    const vid = $('video-main');
-    vid.src = vUrl;
-    vid.load();
-    vid.onloadedmetadata = () => {
-      const d = vid.duration || ver.metadata.duration_sec;
-      if (state.endSec > d || state.endSec <= state.startSec) {
+
+    swapVideoSource(vUrl, seekTo, seq, (d) => {
+      const dur = d || ver.metadata.duration_sec;
+      if (state.endSec > dur || state.endSec <= state.startSec) {
         state.startSec = 0;
-        state.endSec = d;
+        state.endSec = dur;
       }
-      vid.currentTime = Math.min(seekTo, Math.max(0, d - 0.05));
-      drawRuler(d);
-      renderFxLane(d);
+      drawRuler(dur);
+      renderFxLane(dur);
       updateTimelineUI();
       updateBoxUI();
-    };
+    });
 
     $('btn-download').href = `/api/projects/${pid}/versions/${version}/video`;
     $('btn-download').download = `${state.current.title}_v${version}.mp4`;
@@ -605,7 +658,10 @@
   function renderDirectorFeed() {
     const feed = $('director-feed');
     const msgs = state.current?.messages || [];
-    if (!msgs.length) {
+    const active = state.jobs.find(
+      (j) => j.status === 'running' && (!state.current || j.project_id === state.current.id)
+    );
+    if (!msgs.length && !active) {
       feed.innerHTML = `
         <div class="director-empty">
           <div class="director-empty-title">持久导演线程 · Codex Astra (≥ High)</div>
@@ -622,7 +678,7 @@
       const meta = `${m.anchor_summary || ''}${m.elapsed_ms ? ` · ${(m.elapsed_ms / 1000).toFixed(1)}s` : ''}`;
       let extra = '';
       if (m.role === 'director' && m.version != null) {
-        extra = `<img class="dmsg-sb" src="/api/projects/${pid}/versions/${m.version}/storyboard" alt="storyboard" />`;
+        extra = `<img class="dmsg-sb" src="/api/projects/${pid}/versions/${m.version}/storyboard?t=${Date.now()}" alt="storyboard" />`;
       }
       div.innerHTML = `
         <div class="dmsg-head"><strong>${badge}</strong><span class="mono">${meta}</span></div>
@@ -633,6 +689,42 @@
       const img = div.querySelector('.dmsg-sb');
       if (img) img.onclick = () => showInspect(`v${m.version} 审片接触表`, `<img src="${img.src}" style="width:100%;border-radius:6px" />`);
       feed.appendChild(div);
+    }
+
+    // Live streaming Astra execution card
+    if (active) {
+      const elapsedSec = getJobElapsedSec(active);
+      const card = document.createElement('div');
+      card.id = 'live-director-card';
+      card.className = 'dmsg dmsg-live';
+      const head = document.createElement('div');
+      head.className = 'dmsg-head';
+      head.innerHTML = `<strong><span class="dot dot-${active.light} pulse"></span> Astra (${active.reasoning_effort}) 实时执行中</strong><span id="live-card-timer" class="mono">${active.id} · ${elapsedSec.toFixed(1)}s</span>`;
+      card.appendChild(head);
+
+      const list = document.createElement('div');
+      list.className = 'live-step-list';
+      for (const st of (active.steps || []).slice(-6)) {
+        const item = document.createElement('div');
+        item.className = 'live-step-item';
+        const ts = document.createElement('span');
+        ts.className = 'live-step-ts';
+        ts.textContent = st.ts;
+        const txt = document.createElement('span');
+        txt.textContent = st.label === 'Astra 实时进展' ? st.detail : `${st.label}${st.detail ? ` — ${st.detail}` : ''}`;
+        item.appendChild(ts);
+        item.appendChild(txt);
+        list.appendChild(item);
+      }
+      if (state.liveRenderDetail) {
+        const item = document.createElement('div');
+        item.className = 'live-step-item';
+        item.style.borderLeftColor = 'var(--accent-hi)';
+        item.textContent = state.liveRenderDetail;
+        list.appendChild(item);
+      }
+      card.appendChild(list);
+      feed.appendChild(card);
     }
     feed.scrollTop = feed.scrollHeight;
   }
@@ -713,27 +805,76 @@
   }
 
   // ---- Jobs & Live SSE ----
+  function getJobElapsedSec(job) {
+    if (job.elapsed_ms && job.elapsed_ms > 0) {
+      const created = Date.parse(job.created_at);
+      if (job.status === 'running' && Number.isFinite(created)) {
+        return Math.max(job.elapsed_ms / 1000, (Date.now() - created) / 1000);
+      }
+      return job.elapsed_ms / 1000;
+    }
+    const created = Date.parse(job.created_at);
+    return Number.isFinite(created) ? Math.max(0, (Date.now() - created) / 1000) : 0;
+  }
+
+  function syncLiveTicker() {
+    const active = state.jobs.find(
+      (j) => j.status === 'running' && (!state.current || j.project_id === state.current.id)
+    );
+    if (active && !state.liveTickTimer) {
+      state.liveTickTimer = setInterval(() => {
+        const cur = state.jobs.find(
+          (j) => j.status === 'running' && (!state.current || j.project_id === state.current.id)
+        );
+        if (!cur) {
+          clearInterval(state.liveTickTimer);
+          state.liveTickTimer = null;
+          return;
+        }
+        const s = getJobElapsedSec(cur).toFixed(1);
+        const t1 = $('live-bar-timer');
+        if (t1) t1.textContent = `${s}s`;
+        const t2 = $('live-card-timer');
+        if (t2) t2.textContent = `${cur.id} · ${s}s`;
+      }, 250);
+    } else if (!active && state.liveTickTimer) {
+      clearInterval(state.liveTickTimer);
+      state.liveTickTimer = null;
+    }
+  }
+
   async function refreshJobs() {
     const d = await api('/api/jobs');
     state.jobs = d.jobs || [];
     renderLiveJobBanner();
+    updateCodeTruthBadge();
+    renderDirectorFeed();
   }
 
   function renderLiveJobBanner() {
     const active = state.jobs.find((j) => j.status === 'running' && (!state.current || j.project_id === state.current.id));
     const bar = $('live-job-bar');
+    syncLiveTicker();
     if (!active) {
       bar.classList.add('hidden');
+      state.liveRenderDetail = '';
       setGlobalStatus('ok', '就绪');
       return;
     }
-    setGlobalStatus('amber', `Astra (${active.reasoning_effort}) 剪辑中…`);
+    const modeLabel = active.kind === 'recover_code' ? '自动建模 Code' : '剪辑中';
+    setGlobalStatus('amber', `Astra (${active.reasoning_effort}) ${modeLabel}…`);
     bar.classList.remove('hidden');
     const last = active.steps[active.steps.length - 1];
+    const elapsedSec = getJobElapsedSec(active).toFixed(1);
+    const detailText = state.liveRenderDetail || (last ? `${last.ts} · ${last.detail}` : active.anchor_summary);
     bar.innerHTML = `
-      <div><span class="dot dot-${active.light} pulse"></span> <strong>${active.id}</strong> · ${active.current_step}</div>
-      <div class="muted mono">${last ? `${last.ts} · ${last.detail}` : active.anchor_summary}</div>
+      <div class="row-gap">
+        <span><span class="dot dot-${active.light} pulse"></span> <strong>${active.id}</strong> · ${active.current_step}</span>
+        <span id="live-bar-timer" class="mono push-right">${elapsedSec}s</span>
+      </div>
+      <div class="muted mono" id="live-bar-detail"></div>
     `;
+    $('live-bar-detail').textContent = detailText;
   }
 
   function connectSSE() {
@@ -744,22 +885,68 @@
       if (idx >= 0) state.jobs[idx] = job;
       else state.jobs.unshift(job);
       renderLiveJobBanner();
-      if ((job.status === 'done' || job.status === 'error') && state.current && job.project_id === state.current.id) {
-        await loadProject(state.current.id, true);
-        await refreshProjects(state.current.id);
+      updateCodeTruthBadge();
+      if (state.current && job.project_id === state.current.id) {
+        renderDirectorFeed();
+        if (job.status === 'error') {
+          await loadProject(state.current.id, { keepPlayhead: true, skipMedia: true });
+        }
       }
     });
+
     es.addEventListener('version_created', async (ev) => {
       const d = JSON.parse(ev.data);
+      await refreshProjectDropdown(state.current ? state.current.id : null);
       if (state.current && d.project_id === state.current.id) {
-        await loadProject(state.current.id, true);
+        state.liveRenderDetail = '';
+        await loadProject(state.current.id, {
+          keepPlayhead: true,
+          flashFinal: d.version ? d.version.version : null,
+        });
       }
-      await refreshProjects(state.current ? state.current.id : null);
     });
+
     es.addEventListener('code_recovered', async (ev) => {
       const d = JSON.parse(ev.data);
+      await refreshProjectDropdown(state.current ? state.current.id : null);
       if (state.current && d.project_id === state.current.id) {
-        await loadProject(state.current.id, true);
+        await loadProject(state.current.id, { keepPlayhead: true, skipMedia: true });
+      }
+    });
+
+    es.addEventListener('code_changed', async (ev) => {
+      const d = JSON.parse(ev.data);
+      if (state.current && d.project_id === state.current.id) {
+        await loadCodeFiles();
+      }
+    });
+
+    es.addEventListener('live_render_status', (ev) => {
+      const d = JSON.parse(ev.data);
+      if (!state.current || d.project_id !== state.current.id) return;
+      const badge = $('badge-realtime');
+      state.liveRenderDetail = d.detail || '';
+      if (d.phase === 'compiling') {
+        badge.classList.add('hot');
+        badge.textContent = '⚡ 实时重渲染中…';
+      } else if (d.phase === 'preview_ready' || d.phase === 'done') {
+        badge.classList.remove('hot');
+        badge.textContent = '⚡ 实时重渲染 ✓';
+        setTimeout(() => { badge.textContent = '⚡ 实时重渲染'; }, 2400);
+      } else if (d.phase === 'error') {
+        badge.classList.remove('hot');
+        badge.textContent = '⚡ 实时重渲染 !';
+      } else {
+        badge.classList.remove('hot');
+      }
+      renderLiveJobBanner();
+      renderDirectorFeed();
+    });
+
+    es.addEventListener('live_preview_ready', async (ev) => {
+      const d = JSON.parse(ev.data);
+      if (state.current && d.project_id === state.current.id) {
+        await loadLivePreviewMedia(d.rev, d.elapsed_ms, d.source);
       }
     });
   }
@@ -945,10 +1132,7 @@
       };
     });
 
-    $('btn-recover-top').onclick = triggerRecoverCode;
-    $('btn-recover-code').onclick = triggerRecoverCode;
     $('code-file-select').onchange = (e) => openCodeFile(e.target.value);
-    $('btn-save-render-code').onclick = saveAndRenderFromCode;
 
     // Primary video upload/import
     const dzv = $('dropzone-video');
@@ -1184,7 +1368,7 @@
             reasoning_effort: effort,
           }),
         });
-        await loadProject(state.current.id, true);
+        await loadProject(state.current.id, { keepPlayhead: true, skipMedia: true });
       } catch (err) {
         alert(`派发失败: ${err.message}`);
       }

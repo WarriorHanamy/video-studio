@@ -1,5 +1,7 @@
 use crate::config::AppConfig;
-use crate::media::{SceneAnalysis, analyze_mp4_structure, detect_nvenc};
+use crate::media::{
+    SceneAnalysis, analyze_mp4_structure, capture_box_crop_png, capture_frame_png, detect_nvenc,
+};
 use crate::project::{
     AssetRecord, ContextProject, DirectorMessage, EditAnchor, ProductionProject, ProjectStore,
     VersionRecord,
@@ -7,13 +9,14 @@ use crate::project::{
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobStep {
@@ -73,6 +76,8 @@ pub struct RecoverCodeRequest {
 pub struct JobManager {
     jobs: Arc<RwLock<Vec<JobRecord>>>,
     seq: Arc<RwLock<u64>>,
+    project_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    busy_projects: Arc<RwLock<HashSet<String>>>,
     events: broadcast::Sender<StudioEvent>,
 }
 
@@ -81,7 +86,29 @@ impl JobManager {
         Self {
             jobs: Arc::new(RwLock::new(Vec::new())),
             seq: Arc::new(RwLock::new(1)),
+            project_locks: Arc::new(Mutex::new(HashMap::new())),
+            busy_projects: Arc::new(RwLock::new(HashSet::new())),
             events,
+        }
+    }
+
+    pub async fn lock_for_project(&self, project_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.project_locks.lock().await;
+        map.entry(project_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub async fn is_project_busy(&self, project_id: &str) -> bool {
+        self.busy_projects.read().await.contains(project_id)
+    }
+
+    async fn mark_busy(&self, project_id: &str, busy: bool) {
+        let mut set = self.busy_projects.write().await;
+        if busy {
+            set.insert(project_id.to_string());
+        } else {
+            set.remove(project_id);
         }
     }
 
@@ -109,6 +136,19 @@ impl JobManager {
                 label: label.to_string(),
                 detail: detail.to_string(),
             });
+            let snap = j.clone();
+            drop(jobs);
+            let _ = self.events.send(StudioEvent {
+                kind: "job_update".to_string(),
+                payload: serde_json::to_value(snap).unwrap_or_default(),
+            });
+        }
+    }
+
+    async fn update_elapsed(&self, job_id: &str, elapsed_ms: u64) {
+        let mut jobs = self.jobs.write().await;
+        if let Some(j) = jobs.iter_mut().find(|x| x.id == job_id) {
+            j.elapsed_ms = elapsed_ms;
             let snap = j.clone();
             drop(jobs);
             let _ = self.events.send(StudioEvent {
@@ -186,10 +226,14 @@ impl JobManager {
 
         let this = self.clone();
         tokio::spawn(async move {
+            let plock = this.lock_for_project(&project_id).await;
+            let _guard = plock.lock().await;
+            this.mark_busy(&project_id, true).await;
             let started = Instant::now();
             let res = this
                 .execute_recover_code(&id, &cfg, &store, &proj, &effort, &req.hint)
                 .await;
+            this.mark_busy(&project_id, false).await;
             let elapsed = started.elapsed().as_millis() as u64;
             match res {
                 Ok((reply, sha)) => {
@@ -268,7 +312,7 @@ impl JobManager {
     }
 
     async fn execute_recover_code(
-        &self,
+        self: &Arc<Self>,
         job_id: &str,
         cfg: &AppConfig,
         store: &ProjectStore,
@@ -320,6 +364,7 @@ impl JobManager {
 
         let reply = self
             .dispatch_to_agent(
+                job_id,
                 cfg,
                 store,
                 proj,
@@ -490,6 +535,9 @@ impl JobManager {
 
         let this = self.clone();
         tokio::spawn(async move {
+            let plock = this.lock_for_project(&project_id).await;
+            let _guard = plock.lock().await;
+            this.mark_busy(&project_id, true).await;
             let started = Instant::now();
             let res = this
                 .execute_director_edit(
@@ -503,6 +551,7 @@ impl JobManager {
                     &req,
                 )
                 .await;
+            this.mark_busy(&project_id, false).await;
 
             let elapsed = started.elapsed().as_millis() as u64;
             match res {
@@ -610,7 +659,7 @@ impl JobManager {
 
     #[allow(clippy::too_many_arguments)]
     async fn execute_director_edit(
-        &self,
+        self: &Arc<Self>,
         job_id: &str,
         cfg: &AppConfig,
         store: &ProjectStore,
@@ -622,7 +671,14 @@ impl JobManager {
     ) -> Result<(String, VersionRecord)> {
         let started = Instant::now();
         let proj = store.load(project_id)?;
+        let source_ver = proj
+            .versions
+            .iter()
+            .find(|v| v.version == 0)
+            .cloned()
+            .unwrap_or_else(|| base.clone());
         let source_mp4 = store.source_mp4_path(&proj.id)?;
+        let base_mp4 = store.version_video_path(&proj.id, base.version)?;
         let code_dir = store.code_dir(&proj.id)?;
         let analysis_dir = store.analysis_dir(&proj.id)?;
         let out_dir = store.version_dir(&proj.id, target_version)?;
@@ -657,6 +713,45 @@ impl JobManager {
                 .and_then(|s| serde_json::from_str::<SceneAnalysis>(&s).ok())
         };
 
+        // Pre-capture playhead frame + 1:1 cropped NormBox image (<150ms) so Astra sees exact pixels on turn 1
+        let playhead_png = analysis_dir.join("anchor_playhead_full.png");
+        let playhead_snap = if capture_frame_png(
+            &cfg.ffmpeg_bin,
+            &base_mp4,
+            req.anchor.playhead_sec,
+            &playhead_png,
+        )
+        .await
+        .is_ok()
+        {
+            Some(playhead_png)
+        } else {
+            None
+        };
+        let box_crop_png = analysis_dir.join("anchor_box_crop.png");
+        let box_crop_snap = if let Some(nb) = &req.anchor.norm_box {
+            let px = nb.to_pixels(base.metadata.width, base.metadata.height);
+            if capture_box_crop_png(
+                &cfg.ffmpeg_bin,
+                &base_mp4,
+                req.anchor.playhead_sec,
+                px.x,
+                px.y,
+                px.w,
+                px.h,
+                &box_crop_png,
+            )
+            .await
+            .is_ok()
+            {
+                Some(box_crop_png)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let has_nvenc = cfg.prefer_nvenc && detect_nvenc(&cfg.ffmpeg_bin).await;
         let assets_dir = store.assets_dir(&proj.id)?;
         let all_assets: Vec<(&AssetRecord, String, bool)> = proj
@@ -684,11 +779,14 @@ impl JobManager {
             cfg,
             &proj,
             &source_mp4,
+            &source_ver,
             &assets_dir,
             &code_dir,
             &analysis_dir,
             analysis_opt.as_ref(),
             base,
+            playhead_snap.as_deref(),
+            box_crop_snap.as_deref(),
             &out_mp4,
             &out_storyboard,
             has_nvenc,
@@ -710,7 +808,16 @@ impl JobManager {
         .await;
 
         let reply = self
-            .dispatch_to_agent(cfg, store, &proj, effort, &code_dir, &prompt, &req.prompt)
+            .dispatch_to_agent(
+                job_id,
+                cfg,
+                store,
+                &proj,
+                effort,
+                &code_dir,
+                &prompt,
+                &req.prompt,
+            )
             .await?;
 
         // Fail-Closed Code-as-Truth verification: pipeline.py & scene.json MUST exist
@@ -795,7 +902,8 @@ impl JobManager {
 
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_to_agent(
-        &self,
+        self: &Arc<Self>,
+        job_id: &str,
         cfg: &AppConfig,
         store: &ProjectStore,
         proj: &ProductionProject,
@@ -825,7 +933,86 @@ impl JobManager {
 
                 let effort_opt = format!("reasoningEffort={effort}");
                 let latest_proj = store.load(&proj.id)?;
-                let out = if latest_proj.t3_thread_id.trim().is_empty() {
+                let existing_tid = latest_proj.t3_thread_id.trim().to_string();
+
+                // Snapshot previous latestRunId so the live poller only streams NEW thoughts from THIS turn
+                let prev_run_id = if !existing_tid.is_empty() {
+                    query_t3_thread_state(&cfg.t3_bin, &existing_tid)
+                        .await
+                        .map(|s| s.latest_run_id)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+
+                // Spawn real-time Astra progress tailer (aborted cleanly when t3 exits)
+                let tail_mgr = self.clone();
+                let tail_job_id = job_id.to_string();
+                let tail_t3_bin = cfg.t3_bin.clone();
+                let tail_proj_root = project_root.clone();
+                let mut tail_tid = existing_tid.clone();
+                let tail_started = Instant::now();
+                let poller = tokio::spawn(async move {
+                    let mut seen_texts: HashSet<String> = HashSet::new();
+                    let mut last_items: u64 = 0;
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(1600)).await;
+                        let elapsed_ms = tail_started.elapsed().as_millis() as u64;
+                        tail_mgr.update_elapsed(&tail_job_id, elapsed_ms).await;
+
+                        if tail_tid.is_empty()
+                            && let Some(found) =
+                                discover_running_t3_thread(&tail_t3_bin, &tail_proj_root).await
+                        {
+                            tail_tid = found;
+                        }
+                        if tail_tid.is_empty() {
+                            continue;
+                        }
+                        if let Some(snap) = query_t3_thread_state(&tail_t3_bin, &tail_tid).await {
+                            let active_run = if !snap.active_run_id.is_empty() {
+                                snap.active_run_id.as_str()
+                            } else if !snap.latest_run_id.is_empty()
+                                && snap.latest_run_id != prev_run_id
+                            {
+                                snap.latest_run_id.as_str()
+                            } else {
+                                ""
+                            };
+
+                            if !active_run.is_empty() {
+                                let mut pushed_msg = false;
+                                for (run_id, text) in &snap.assistant_msgs {
+                                    if run_id == active_run && !text.trim().is_empty() {
+                                        let norm = text.trim().to_string();
+                                        if seen_texts.insert(norm.clone()) {
+                                            let first_line = norm
+                                                .lines()
+                                                .find(|l| !l.trim().is_empty())
+                                                .unwrap_or(&norm);
+                                            let short_detail: String =
+                                                first_line.chars().take(180).collect();
+                                            tail_mgr
+                                                .push_step(
+                                                    &tail_job_id,
+                                                    "amber",
+                                                    "Astra 实时进展",
+                                                    &short_detail,
+                                                )
+                                                .await;
+                                            pushed_msg = true;
+                                        }
+                                    }
+                                }
+                                if !pushed_msg && snap.item_count > last_items {
+                                    last_items = snap.item_count;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                let out = if existing_tid.is_empty() {
                     let short_title: String = title_hint.chars().take(36).collect();
                     Command::new(&cfg.t3_bin)
                         .args([
@@ -854,7 +1041,7 @@ impl JobManager {
                         .args([
                             "thread",
                             "configure",
-                            &latest_proj.t3_thread_id,
+                            &existing_tid,
                             "--provider",
                             &cfg.t3_provider,
                             "--model",
@@ -868,14 +1055,7 @@ impl JobManager {
                         .await;
 
                     Command::new(&cfg.t3_bin)
-                        .args([
-                            "thread",
-                            "send",
-                            "--wait",
-                            "--json",
-                            &latest_proj.t3_thread_id,
-                            prompt,
-                        ])
+                        .args(["thread", "send", "--wait", "--json", &existing_tid, prompt])
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
                         .output()
@@ -884,6 +1064,8 @@ impl JobManager {
                             format!("Failed to invoke t3 thread send ({})", cfg.t3_bin)
                         })?
                 };
+
+                poller.abort();
 
                 if !out.status.success() {
                     bail!(
@@ -897,7 +1079,7 @@ impl JobManager {
                     serde_json::from_slice(&out.stdout).unwrap_or_else(|_| serde_json::json!({}));
                 if let Some(tid) = val.get("threadId").and_then(|v| v.as_str())
                     && !tid.is_empty()
-                    && latest_proj.t3_thread_id.is_empty()
+                    && existing_tid.is_empty()
                     && let Ok(mut p) = store.load(&proj.id)
                 {
                     p.t3_thread_id = tid.to_string();
@@ -940,6 +1122,94 @@ impl JobManager {
             other => bail!("Unsupported agent backend: {other}"),
         }
     }
+}
+
+struct T3ThreadSnap {
+    active_run_id: String,
+    latest_run_id: String,
+    item_count: u64,
+    assistant_msgs: Vec<(String, String)>,
+}
+
+async fn query_t3_thread_state(t3_bin: &str, thread_id: &str) -> Option<T3ThreadSnap> {
+    let out = Command::new(t3_bin)
+        .args(["thread", "show", thread_id, "--messages", "12", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let thread = val.get("thread")?;
+    let active_run_id = thread
+        .get("activeRunId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let latest_run_id = thread
+        .get("latestRunId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let item_count = thread
+        .get("itemCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let mut assistant_msgs = Vec::new();
+    if let Some(arr) = val.get("messages").and_then(|v| v.as_array()) {
+        for m in arr {
+            if m.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+                let rid = m
+                    .get("runId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let txt = m
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                assistant_msgs.push((rid, txt));
+            }
+        }
+    }
+    Some(T3ThreadSnap {
+        active_run_id,
+        latest_run_id,
+        item_count,
+        assistant_msgs,
+    })
+}
+
+async fn discover_running_t3_thread(t3_bin: &str, project_root: &Path) -> Option<String> {
+    let out = Command::new(t3_bin)
+        .args(["thread", "list", "--project"])
+        .arg(project_root)
+        .arg("--json")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let arr: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
+    for item in &arr {
+        if item.get("status").and_then(|v| v.as_str()) == Some("running")
+            && let Some(tid) = item.get("threadId").and_then(|v| v.as_str())
+            && !tid.is_empty()
+        {
+            return Some(tid.to_string());
+        }
+    }
+    arr.first()
+        .and_then(|x| x.get("threadId"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1030,11 +1300,14 @@ fn build_code_truth_edit_prompt(
     cfg: &AppConfig,
     proj: &ProductionProject,
     source_mp4: &Path,
+    source_ver: &VersionRecord,
     assets_dir: &Path,
     code_dir: &Path,
     analysis_dir: &Path,
     analysis: Option<&SceneAnalysis>,
     base: &VersionRecord,
+    playhead_snap: Option<&Path>,
+    box_crop_snap: Option<&Path>,
     out_mp4: &Path,
     out_storyboard: &Path,
     has_nvenc: bool,
@@ -1043,27 +1316,47 @@ fn build_code_truth_edit_prompt(
     all_contexts: &[(&ContextProject, bool)],
     user_prompt: &str,
 ) -> String {
+    let sm = &source_ver.metadata;
     let m = &base.metadata;
     let scope_desc = match anchor.scope.as_str() {
         "extract_selected" => {
-            "仅提取并输出选定区间 [start_sec, end_sec]（在 scene.json 的 segments 中体现）。"
+            "仅提取并输出选定区间 [start_sec, end_sec]（基于当前 vN 时间线映射到 scene.json 的 segments）。"
         }
         "full_video" => "对整条视频生效，选定区间作为重点参考段。",
         _ => {
-            "手术刀式局部编辑（splice_selected）：仅在 [start_sec, end_sec] 区间施加效果，其余区间保持母片原样并无缝拼接。"
+            "手术刀式局部编辑（splice_selected）：仅在 [start_sec, end_sec] 区间施加效果，其余区间保持原样并无缝拼接。"
         }
     };
 
     let box_section = if let Some(nb) = &anchor.norm_box {
         let b = nb.normalized();
         let px = b.to_pixels(m.width, m.height);
+        let crop_note = box_crop_snap
+            .map(|p| {
+                format!(
+                    "；已预截取框选区 1:1 像素特写供你直接查看：`{}`",
+                    p.display()
+                )
+            })
+            .unwrap_or_default();
         format!(
-            "- **画面空间框选 (NormBox)**: 归一化 `({:.4}, {:.4}) -> ({:.4}, {:.4})`；像素 `x={}, y={}, w={}, h={}`（画幅 {}×{}）\n",
+            "- **画面空间框选 (NormBox)**: 归一化 `({:.4}, {:.4}) -> ({:.4}, {:.4})`；像素 `x={}, y={}, w={}, h={}`（画幅 {}×{}）{crop_note}\n",
             b.x0, b.y0, b.x1, b.y1, px.x, px.y, px.w, px.h, m.width, m.height
         )
     } else {
         "- **画面空间框选**: 未框选（全画幅）\n".to_string()
     };
+
+    let playhead_note = playhead_snap
+        .map(|p| {
+            format!(
+                "- **当前播放头画面快照 (`v{}` @ {:.3}s)**: `{}`\n",
+                base.version,
+                anchor.playhead_sec,
+                p.display()
+            )
+        })
+        .unwrap_or_default();
 
     let markers_section = if anchor.markers.is_empty() {
         String::new()
@@ -1153,10 +1446,11 @@ fn build_code_truth_edit_prompt(
         "你是视频工程「{}」的 Code-as-Truth 导演与 FFmpeg 编译器工程师。\n\n\
         {bootstrap_note}\n\
         ## 当前画面上下文与选段锚点\n\
-        - **不可变母片 `source.mp4`**: `{}` ({}×{}, {:.2}fps, {:.3}s, audio={})\n\
-        - **时间选段**: `{:.3}s` → `{:.3}s`（播放头 `{:.3}s`）\n\
+        - **不可变母片 `source.mp4` (`v0`)**: `{}` ({}×{}, {:.2}fps, {:.3}s, audio={})\n\
+        - **用户当前审看的基线版本 (`v{}`)**: 时长 `{:.3}s` ({}×{}, {:.2}fps) —— 以下时间选段与播放头均以 `v{}` 的成片时间线为坐标系\n\
+        - **时间选段 (`v{}` 时间线)**: `{:.3}s` → `{:.3}s`（播放头 `{:.3}s`）\n\
         - **作用范围**: {scope_desc}\n\
-        {box_section}{markers_section}\n\
+        {playhead_note}{box_section}{markers_section}\n\
         {assets_section}{contexts_section}\
         ## 用户本轮编辑指令\n\
         {user_prompt}\n\n\
@@ -1169,15 +1463,22 @@ fn build_code_truth_edit_prompt(
         3. 用 `ffprobe` 校验成片完整可播，并用简洁中文汇报代码修改点与成片参数。",
         proj.title,
         source_mp4.display(),
-        m.width,
-        m.height,
-        m.fps,
-        m.duration_sec,
-        if m.has_audio {
-            m.audio_codec.as_str()
+        sm.width,
+        sm.height,
+        sm.fps,
+        sm.duration_sec,
+        if sm.has_audio {
+            sm.audio_codec.as_str()
         } else {
             "无"
         },
+        base.version,
+        m.duration_sec,
+        m.width,
+        m.height,
+        m.fps,
+        base.version,
+        base.version,
         anchor.start_sec,
         anchor.end_sec,
         anchor.playhead_sec,

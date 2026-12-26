@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Video Studio · Rust Agentic FFmpeg Editor</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-badge">V</div>
+          <span class="brand-title">Video Studio</span>
+          <span id="badge-hw" class="chip chip-rust">NVENC 检测中</span>
+          <span id="badge-engine" class="chip chip-blue">T3 · gpt-6.3-astra</span>
+        </div>
+
+        <div class="doc-controls">
+          <select id="project-select" class="select doc-select" aria-label="选择视频项目"></select>
+          <button id="btn-open-import" class="btn btn-primary" type="button">+ 导入 / 上传视频</button>
+          <a id="btn-download" class="btn hidden" download="render.mp4">导出 MP4</a>
+        </div>
+
+        <div class="status-cluster">
+          <div id="global-light" class="light-pill" title="实时状态呼吸灯">
+            <span id="global-dot" class="led led-green"></span>
+            <span id="global-text">就绪</span>
+          </div>
+          <button id="btn-theme" class="btn" type="button">浅色/深色</button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <!-- LEFT: VIDEO STAGE + SPATIAL BOX ANCHOR + FILMSTRIP TIMELINE -->
+        <section class="stage-pane">
+          <div class="subbar">
+            <div id="version-bar" class="version-pills"></div>
+            <div class="row-tight push-right">
+              <button id="btn-compare" class="btn" type="button" title="左右滑动对比当前版本与参考版本">对比 A/B：关</button>
+              <select id="compare-select" class="select select-sm hidden" aria-label="选择对比版本"></select>
+              <button id="btn-box-mode" class="btn btn-anchor active" type="button" title="在画面上按住拖拽框选精确像素区域">📐 画面框选：开</button>
+              <button id="btn-clear-box" class="btn hidden" type="button">清除框选</button>
+              <button id="btn-snap-frame" class="btn" type="button" title="截取当前播放头画面并附给 Agent 视觉参考">📸 抓当前帧</button>
+            </div>
+          </div>
+
+          <div class="video-stage-wrap">
+            <div id="empty-stage" class="empty-stage">
+              <div class="empty-card">
+                <div class="empty-title">🎬 拖入视频或点击左上角「导入 / 上传视频」</div>
+                <p class="meta">支持本地路径零拷贝导入、拖拽上传 MP4/MOV/MKV，精准框选时间段 + 画面区域 + 语音/图片/音频多模态提示驱动 FFmpeg 剪辑。</p>
+                <button id="btn-empty-import" class="btn btn-primary" type="button">立即导入视频</button>
+              </div>
+            </div>
+
+            <div id="player-box" class="player-box hidden">
+              <div id="media-frame" class="media-frame">
+                <video id="video-main" playsinline preload="metadata"></video>
+                <div id="compare-layer" class="compare-layer hidden">
+                  <video id="video-compare" muted playsinline preload="metadata"></video>
+                  <div class="compare-tag tag-left" id="compare-label-a">A · v0</div>
+                </div>
+                <div id="compare-tag-b" class="compare-tag tag-right hidden">B · 当前</div>
+                <div id="compare-divider" class="compare-divider hidden" title="左右拖动对比">
+                  <div class="compare-knob">⇄</div>
+                </div>
+                <!-- Spatial NormBox Overlay -->
+                <div id="box-overlay" class="box-overlay">
+                  <div id="box-rect" class="box-rect hidden">
+                    <span id="box-coord-tag" class="box-coord-tag"></span>
+                  </div>
+                </div>
+              </div>
+              <div id="video-meta-bar" class="video-meta-bar"></div>
+            </div>
+          </div>
+
+          <!-- TIMELINE + FILMSTRIP + WAVEFORM + QUICK L1 FFMPEG OPS -->
+          <div id="timeline-panel" class="timeline-panel hidden">
+            <div class="transport-bar">
+              <div class="seg">
+                <button id="btn-step-back-big" class="icon-btn" type="button" title="-0.5 秒">−0.5s</button>
+                <button id="btn-step-back-frame" class="icon-btn" type="button" title="上一帧">−1f</button>
+                <button id="btn-play" class="icon-btn btn-play" type="button" title="播放 / 暂停 (Space)">▶</button>
+                <button id="btn-step-fwd-frame" class="icon-btn" type="button" title="下一帧">+1f</button>
+                <button id="btn-step-fwd-big" class="icon-btn" type="button" title="+0.5 秒">+0.5s</button>
+              </div>
+
+              <span id="timecode-readout" class="timecode-readout">00:00.000 / 00:00.000</span>
+
+              <div class="seg">
+                <button id="btn-set-in" class="icon-btn" type="button" title="将当前播放头设为选段起点 (I)">设为起点 [I]</button>
+                <button id="btn-set-out" class="icon-btn" type="button" title="将当前播放头设为选段终点 (O)">设为终点 [O]</button>
+                <button id="btn-loop-sel" class="icon-btn" type="button" title="循环试看选定区间">🔁 循环选段</button>
+                <button id="btn-add-marker" class="icon-btn" type="button" title="在当前帧打标记点 (M)">+ 标记 [M]</button>
+              </div>
+
+              <span id="selection-readout" class="chip chip-blue push-right">选段 0.00s → 0.00s</span>
+            </div>
+
+            <!-- Interactive Filmstrip & Waveform Track -->
+            <div id="timeline-track" class="timeline-track">
+              <img id="filmstrip-img" class="filmstrip-img" alt="timeline filmstrip" draggable="false" />
+              <canvas id="waveform-canvas" class="waveform-canvas"></canvas>
+              <div id="selection-band" class="selection-band">
+                <div id="handle-in" class="sel-handle handle-left" title="拖动调整选段起点"></div>
+                <div id="handle-out" class="sel-handle handle-right" title="拖动调整选段终点"></div>
+              </div>
+              <div id="markers-layer" class="markers-layer"></div>
+              <div id="playhead-line" class="playhead-line"></div>
+            </div>
+
+            <!-- L1 Zero-Token Instant FFmpeg Operations -->
+            <div class="quick-ops-bar">
+              <span class="meta">⚡ L1 秒级确定性剪辑 (0 Token)：</span>
+              <button class="btn btn-sm" data-quick="trim_extract" type="button">✂️ 仅保留选段</button>
+              <button class="btn btn-sm" data-quick="delete_segment" type="button">🗑️ 删去选段</button>
+              <button class="btn btn-sm" data-quick="speed_segment" data-speed="1.5" type="button">⏩ 选段 1.5×</button>
+              <button class="btn btn-sm" data-quick="speed_segment" data-speed="0.5" type="button">🐢 选段 0.5×</button>
+              <button class="btn btn-sm" data-quick="blur_box" type="button">🟩 框选区打码</button>
+              <button class="btn btn-sm" data-quick="crop_box" type="button">📐 裁切框选区</button>
+              <button class="btn btn-sm" data-quick="mute_segment" type="button">🔇 选段静音</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- RIGHT: MULTIMODAL COMPOSER + JOBS + VERSIONS + SETTINGS -->
+        <aside class="side-pane">
+          <div class="side-tabs">
+            <button id="tab-edit" class="tab-btn active" type="button">✨ 多模态剪辑</button>
+            <button id="tab-jobs" class="tab-btn" type="button">
+              💡 呼吸灯 &amp; 脚本
+              <span id="jobs-badge" class="badge hidden">0</span>
+            </button>
+            <button id="tab-versions" class="tab-btn" type="button">📚 版本栈</button>
+            <button id="tab-cfg" class="tab-btn" type="button">⚙️ 设置</button>
+          </div>
+
+          <!-- ACTIVE MULTIMODAL ANCHOR SUMMARY -->
+          <div id="anchor-card" class="anchor-card">
+            <div class="anchor-card-head">
+              <span id="anchor-range-badge" class="anchor-badge">未加载视频</span>
+              <select id="scope-select" class="select select-xs" title="选段作用方式">
+                <option value="splice_selected">只改选段并拼回全片</option>
+                <option value="extract_selected">仅提取并导出选段</option>
+                <option value="full_video">作用于整条视频</option>
+              </select>
+            </div>
+            <div id="anchor-chips" class="chip-row"></div>
+          </div>
+
+          <!-- PANEL 1: MULTIMODAL PROMPT COMPOSER -->
+          <div id="panel-edit" class="side-panel active">
+            <div id="chat-feed" class="feed">
+              <div class="welcome-card">
+                <div class="welcome-title">🎯 不止文本：四维多模态精准锚定剪辑</div>
+                <ul>
+                  <li><strong>时间轴选段</strong>：拖动下方胶片条左右手柄或按 <code>I</code>/<code>O</code> 锁定毫秒级 <code>[start, end]</code>。</li>
+                  <li><strong>画面空间框选</strong>：直接在视频画面拖拽红蓝框，像素坐标自动喂给 FFmpeg。</li>
+                  <li><strong>多模态素材与语音</strong>：拖入 Logo 图片、BGM/音效、B-Roll、SRT 字幕、当前帧截图或直接点 <strong>🎤 语音录入</strong>。</li>
+                  <li><strong>非破坏性迭代</strong>：每次由 <strong>T3 Code · Codex Astra</strong> 渲染独立版本 <code>v1/v2…</code>，支持一键 A/B 拉杆对比。</li>
+                </ul>
+              </div>
+            </div>
+
+            <form id="edit-form" class="composer">
+              <!-- Quick Multimodal Attachments + Voice Bar -->
+              <div class="mm-toolbar">
+                <label class="btn btn-sm file-btn" title="附带参考图/Logo/贴纸">
+                  🖼️ 图片/Logo
+                  <input id="inp-att-image" type="file" accept="image/*" hidden />
+                </label>
+                <label class="btn btn-sm file-btn" title="附带背景音乐/音效/配音">
+                  🎵 音频/BGM
+                  <input id="inp-att-audio" type="file" accept="audio/*" hidden />
+                </label>
+                <label class="btn btn-sm file-btn" title="附带画中画/B-Roll 视频或 SRT 字幕">
+                  🎞️ 素材/字幕
+                  <input id="inp-att-media" type="file" accept="video/*,.srt,.ass,.vtt" hidden />
+                </label>
+                <button id="btn-voice" class="btn btn-sm" type="button" title="录制语音指令或直接作为选段配音">🎤 语音</button>
+                <span id="voice-status" class="meta hidden">录音中…</span>
+              </div>
+
+              <!-- Attached Multimodal Chips -->
+              <div id="attachment-strip" class="attachment-strip hidden"></div>
+
+              <!-- Preset Prompt Suggestions -->
+              <div class="preset-row">
+                <button class="preset-chip" type="button" data-prompt="在选段顶部加不透明深色条与居中白色中文标题「核心亮点演示」，右上角加实时时间码，片尾加 0.5 秒淡出。">顶栏标题+时间码</button>
+                <button class="preset-chip" type="button" data-prompt="在选段期间对画面框选区域做 1.6x 平滑放大聚焦特写，并用高亮边框标出目标，其余时段保持原画幅。">框选区特写聚焦</button>
+                <button class="preset-chip" type="button" data-prompt="将附带的图片素材按比例缩放到框选区域内作为水印叠加在选定时间段，加 0.3 秒淡入淡出。">框选区贴图/Logo</button>
+                <button class="preset-chip" type="button" data-prompt="将附带的音频素材混入选定时间段，自动做 0.5 秒淡入淡出并与原声平衡音量。">选段叠配音/BGM</button>
+              </div>
+
+              <div class="composer-row">
+                <textarea id="prompt-input" class="textarea" rows="3" placeholder="描述你想对选中片段/框选区域做的精细修改（支持配合附带图片、音频、截图与语音，Enter 发送 / Shift+Enter 换行）"></textarea>
+                <button id="btn-submit-edit" class="btn btn-primary send-btn" type="submit">执行剪辑</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- PANEL 2: LIVE JOBS & REPRODUCIBLE SCRIPT -->
+          <div id="panel-jobs" class="side-panel">
+            <div class="panel-toolbar">
+              <span class="meta">SSE 实时步骤呼吸灯 · 每次编辑均生成可复现 cut.sh</span>
+              <button id="btn-clear-jobs" class="btn btn-sm" type="button">清理已完成</button>
+            </div>
+            <div id="jobs-list" class="jobs-list">
+              <div class="empty">暂无运行中的剪辑任务。</div>
+            </div>
+          </div>
+
+          <!-- PANEL 3: NON-DESTRUCTIVE VERSION STACK -->
+          <div id="panel-versions" class="side-panel">
+            <div class="panel-toolbar">
+              <span class="meta">非破坏性版本栈（点击切换、A/B 对比或看 cut.sh）</span>
+            </div>
+            <div id="versions-list" class="versions-list">
+              <div class="empty">导入视频后显示版本历史。</div>
+            </div>
+          </div>
+
+          <!-- PANEL 4: SETTINGS -->
+          <div id="panel-cfg" class="side-panel">
+            <form id="cfg-form" class="cfg-form">
+              <label class="field">
+                <span>Agent 调度后端</span>
+                <select id="cfg-backend" class="select">
+                  <option value="t3">T3 Code CLI (推荐 · 手机同步可见)</option>
+                  <option value="codex">Codex CLI 直连 (codex exec)</option>
+                  <option value="agy">Antigravity CLI (agy)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>T3 Provider（t3 模式下有效）</span>
+                <input id="cfg-provider" class="input" type="text" placeholder="codex" />
+              </label>
+              <label class="field">
+                <span>模型 Slug</span>
+                <input id="cfg-model" class="input" type="text" placeholder="gpt-6.3-astra" />
+              </label>
+              <label class="field-check">
+                <input id="cfg-nvenc" type="checkbox" />
+                <span>优先使用 NVIDIA NVENC 硬件编码（不可用时自动回退 libx264）</span>
+              </label>
+              <label class="field">
+                <span>中文字体路径 (drawtext)</span>
+                <input id="cfg-font" class="input" type="text" />
+              </label>
+              <label class="field">
+                <span>本地素材扫描目录（每行一个）</span>
+                <textarea id="cfg-watch" class="textarea" rows="3"></textarea>
+              </label>
+              <div class="row-tight">
+                <button class="btn btn-primary" type="submit">保存配置</button>
+                <span id="cfg-saved" class="meta hidden">已保存</span>
+              </div>
+            </form>
+          </div>
+        </aside>
+      </main>
+    </div>
+
+    <!-- IMPORT / UPLOAD MODAL -->
+    <div id="import-modal" class="modal hidden">
+      <div class="modal-backdrop" id="modal-backdrop"></div>
+      <div class="modal-card">
+        <div class="modal-head">
+          <span class="modal-title">导入或上传视频素材</span>
+          <button id="btn-close-modal" class="icon-btn" type="button">✕</button>
+        </div>
+
+        <div class="modal-body">
+          <div id="dropzone-video" class="dropzone">
+            <div>📂 拖拽 MP4 / MOV / MKV / WebM 到这里，或点击选择文件上传</div>
+            <input id="inp-upload-video" type="file" accept="video/*" hidden />
+          </div>
+
+          <div class="divider-label">或：零拷贝导入本机视频路径</div>
+          <form id="import-path-form" class="row-tight">
+            <input id="inp-import-path" class="input flex-1" type="text" placeholder="/path/to/video.mp4" />
+            <button class="btn btn-primary" type="submit">直接导入</button>
+          </form>
+
+          <div id="local-videos-section" class="local-videos hidden">
+            <div class="divider-label">监控目录中的本地素材（点击即导）</div>
+            <div id="local-videos-list" class="local-videos-list"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SCRIPT / STORYBOARD VIEWER MODAL -->
+    <div id="inspect-modal" class="modal hidden">
+      <div class="modal-backdrop" id="inspect-backdrop"></div>
+      <div class="modal-card modal-wide">
+        <div class="modal-head">
+          <span id="inspect-title" class="modal-title">查看脚本 / 审片接触表</span>
+          <button id="btn-close-inspect" class="icon-btn" type="button">✕</button>
+        </div>
+        <div id="inspect-body" class="modal-body"></div>
+      </div>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

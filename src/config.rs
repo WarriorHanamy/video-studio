@@ -1,0 +1,155 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub bind_addr: String,
+    pub workspace_dir: PathBuf,
+    pub ffmpeg_bin: String,
+    pub ffprobe_bin: String,
+    pub prefer_nvenc: bool,
+    pub font_path: String,
+    /// Agent execution backend: "t3" | "codex" | "agy"
+    pub agent_backend: String,
+    pub t3_bin: String,
+    pub t3_provider: String,
+    pub t3_model: String,
+    pub codex_bin: String,
+    pub agy_bin: String,
+    #[serde(default)]
+    pub watch_dirs: Vec<PathBuf>,
+}
+
+fn find_bin(home: &Path, name: &str) -> String {
+    let local = home.join(".local/bin").join(name);
+    if local.exists() {
+        return local.to_string_lossy().to_string();
+    }
+    let brew = PathBuf::from("/opt/homebrew/bin").join(name);
+    if brew.exists() {
+        return brew.to_string_lossy().to_string();
+    }
+    name.to_string()
+}
+
+fn detect_default_cjk_font() -> String {
+    let candidates = [
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ];
+    for c in candidates {
+        if Path::new(c).exists() {
+            return c.to_string();
+        }
+    }
+    String::new()
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        let home_dir = PathBuf::from(&home);
+
+        let workspace_dir = std::env::var("VIDEO_STUDIO_WORKSPACE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir.join(".local/share/video-studio/workspace"));
+
+        let bind_addr = std::env::var("VIDEO_STUDIO_BIND")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "127.0.0.1:7843".to_string());
+
+        let mut watch_dirs = Vec::new();
+        let default_inputs = home_dir.join("video-studio/inputs");
+        if default_inputs.is_dir() {
+            watch_dirs.push(default_inputs);
+        }
+
+        Self {
+            bind_addr,
+            workspace_dir,
+            ffmpeg_bin: find_bin(&home_dir, "ffmpeg"),
+            ffprobe_bin: find_bin(&home_dir, "ffprobe"),
+            prefer_nvenc: true,
+            font_path: detect_default_cjk_font(),
+            agent_backend: "t3".to_string(),
+            t3_bin: find_bin(&home_dir, "t3"),
+            t3_provider: "codex".to_string(),
+            t3_model: "gpt-6.3-astra".to_string(),
+            codex_bin: find_bin(&home_dir, "codex"),
+            agy_bin: find_bin(&home_dir, "agy"),
+            watch_dirs,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn config_path() -> PathBuf {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home).join(".config/video-studio/config.json")
+    }
+
+    pub fn load_or_init() -> Result<Self> {
+        let path = Self::config_path();
+        if path.exists() {
+            let raw = fs::read_to_string(&path)
+                .with_context(|| format!("Failed to read config: {}", path.display()))?;
+            let cfg: AppConfig = serde_json::from_str(&raw)
+                .with_context(|| format!("Invalid JSON in config: {}", path.display()))?;
+            fs::create_dir_all(&cfg.workspace_dir)?;
+            return Ok(cfg);
+        }
+        let cfg = Self::default();
+        fs::create_dir_all(&cfg.workspace_dir)?;
+        cfg.save()?;
+        Ok(cfg)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let raw = serde_json::to_string_pretty(self)?;
+        fs::write(&path, raw)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    pub fn is_safe_id(s: &str) -> bool {
+        !s.is_empty()
+            && s.len() <= 128
+            && !s.contains("..")
+            && !s.contains('/')
+            && !s.contains('\\')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppConfig;
+
+    #[test]
+    fn safe_id_rejects_traversal() {
+        assert!(AppConfig::is_safe_id("clip-01_v2.mp4"));
+        assert!(!AppConfig::is_safe_id(""));
+        assert!(!AppConfig::is_safe_id("../etc/passwd"));
+        assert!(!AppConfig::is_safe_id("a/b"));
+        assert!(!AppConfig::is_safe_id("a\\b"));
+    }
+}

@@ -1,6 +1,20 @@
 # Video Studio
 
-Application-native, single-binary **Rust Agentic NLE (Non-Linear Video Editor)** built for **persistent single-MP4 video productions** — combining a pro darkroom 3-column monitor + full-width multi-track timeline, persistent Media Bin, linked codebase/document context projects, and unified high-rigor **Codex (`gpt-6.3-astra`, `reasoningEffort >= high`)** surgical FFmpeg rendering via **T3 Code**.
+> **Application-native, single-binary Rust Agentic NLE** — select time ranges on a multi-track timeline, drag spatial pixel boxes directly on the video canvas, attach persistent assets & external codebases, and let **Codex (`gpt-6.3-astra`, `reasoningEffort >= high`)** edit your video as **Git-versioned Code-as-Truth** with sub-second NVENC real-time re-rendering.
+
+<p align="center">
+  <img src="docs/demo.gif" alt="Video Studio — UI Timeline & Spatial Box Selection + Natural Language Code-as-Truth Editing Demo" width="100%" />
+</p>
+
+<p align="center">
+  <sub>
+    Interactive workflow on open-source sample footage (<em>Pacific Sea Nettle</em>, CC-BY test clip):
+    <strong>1)</strong> drag <code>[In, Out]</code> timeline range &nbsp;→&nbsp;
+    <strong>2)</strong> draw spatial pixel <code>NormBox</code> on canvas &nbsp;→&nbsp;
+    <strong>3)</strong> natural-language prompt &amp; live Astra streaming &nbsp;→&nbsp;
+    <strong>4)</strong> single-pass NVENC compile from <code>code/scene.json</code> &amp; <code>A/B</code> split-wipe review.
+  </sub>
+</p>
 
 ## Design Philosophy
 
